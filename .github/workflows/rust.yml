@@ -41,6 +41,20 @@ jobs:
       with:
         command: test
 
+    # Check the optional serde configuration
+    - uses: actions-rs/cargo@v1
+      with:
+        command: check
+        args: --features serde
+    - uses: actions-rs/cargo@v1
+      with:
+        command: doc
+        args: --no-deps --features serde
+    - uses: actions-rs/cargo@v1
+      with:
+        command: test
+        args: --features serde
+
   clippy-on-diffs:
     runs-on: windows-2022
     steps:
@@ -54,3 +68,8 @@ jobs:
       with:
         token: ${{ secrets.GITHUB_TOKEN }}
 
+    - uses: actions-rs/clippy-check@v1
+      with:
+        token: ${{ secrets.GITHUB_TOKEN }}
+        name: clippy-serde
+        args: --features serde
