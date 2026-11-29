@@ -19,13 +19,13 @@ pub enum CallbackData {
     FromFile(CallbackDataFromFile),
 }
 
-#[derive(Debug)]
 pub struct RealTimeCallbackData {
     /// Represents how many events have been handled so far
     events_handled: AtomicUsize,
     schema_locator: SchemaLocator,
     /// List of Providers associated with the Trace. This also owns the callback closures and their state
     providers: Vec<Provider>,
+    callbacks: RwLock<Vec<EtwCallback>>,
     trace_kind: TraceKind,
 }
 
@@ -64,13 +64,30 @@ fn is_mof(flags: u16) -> bool {
     flags & CLASSIC_HEADER != 0 && flags & TRACE_MESSAGE == 0
 }
 
+impl std::fmt::Debug for RealTimeCallbackData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RealTimeCallbackData")
+            .field("events_handled", &self.events_handled)
+            .field("schema_locator", &self.schema_locator)
+            .field("providers", &self.providers)
+            .field("trace_kind", &self.trace_kind)
+            .finish_non_exhaustive()
+    }
+}
 impl RealTimeCallbackData {
     pub fn new(trace_kind: TraceKind) -> Self {
         Self {
             events_handled: AtomicUsize::new(0),
             schema_locator: SchemaLocator::new(),
             providers: Vec::new(),
+            callbacks: RwLock::new(Vec::new()),
             trace_kind,
+        }
+    }
+
+    pub fn add_callback(&mut self, callback: EtwCallback) {
+        if let Ok(callbacks) = self.callbacks.get_mut() {
+            callbacks.push(callback);
         }
     }
 
@@ -93,6 +110,11 @@ impl RealTimeCallbackData {
 
     pub fn on_event(&self, record: &EventRecord) {
         self.events_handled.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut callbacks) = self.callbacks.write() {
+            for callback in callbacks.iter_mut() {
+                callback(record, &self.schema_locator);
+            }
+        }
         self.dispatch(record, |record| {
             self.schema_locator
                 .event_schema(record)
@@ -214,6 +236,54 @@ mod tests {
         panic!("the schema must not be looked up for this event")
     }
 
+    #[test]
+    fn general_callbacks_receive_unknown_and_known_providers_before_specific_callbacks() {
+        let mut data = RealTimeCallbackData::new(TraceKind::User);
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        for number in [1, 2] {
+            let calls = calls.clone();
+            data.add_callback(Box::new(move |record, _| {
+                calls.lock().unwrap().push((record.provider_id(), number));
+            }));
+        }
+        let provider_calls = calls.clone();
+        data.add_provider(
+            Provider::by_guid(PROVIDER_A)
+                .add_callback(move |record, _| {
+                    provider_calls
+                        .lock()
+                        .unwrap()
+                        .push((record.provider_id(), 3));
+                })
+                .build(),
+        );
+        data.on_event(&record(PROVIDER_B, HEADER_64_BIT));
+        data.on_event(&record(PROVIDER_A, HEADER_64_BIT));
+        assert_eq!(data.events_handled(), 2);
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (PROVIDER_B, 1),
+                (PROVIDER_B, 2),
+                (PROVIDER_A, 1),
+                (PROVIDER_A, 2),
+                (PROVIDER_A, 3)
+            ]
+        );
+    }
+
+    #[test]
+    fn general_callback_works_without_any_registered_providers() {
+        let mut data = RealTimeCallbackData::new(TraceKind::User);
+        let count = Arc::new(AtomicUsize::new(0));
+        let observed = count.clone();
+        data.add_callback(Box::new(move |_, _| {
+            observed.fetch_add(1, Ordering::Relaxed);
+        }));
+        data.on_event(&record(PROVIDER_B, HEADER_64_BIT));
+        assert_eq!(count.load(Ordering::Relaxed), 1);
+        assert_eq!(data.events_handled(), 1);
+    }
     #[test]
     fn mof_classification() {
         assert!(is_mof(CLASSIC_HEADER));

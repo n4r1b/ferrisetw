@@ -566,6 +566,18 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
         self
     }
 
+    /// Add a callback invoked for every event received by this trace.
+    ///
+    /// Callbacks run in the order added, before callbacks registered on matching
+    /// providers. For an existing session, this does not enable providers or
+    /// change the session: only events already emitted to it can be observed.
+    pub fn add_callback<F>(mut self, callback: F) -> Self
+    where
+        F: FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static,
+    {
+        self.rt_callback_data.add_callback(Box::new(callback));
+        self
+    }
     /// Enable a Provider for this trace
     ///
     /// This will invoke the provider's callback whenever an event is available
