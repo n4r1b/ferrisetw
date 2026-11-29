@@ -317,6 +317,15 @@ impl<'schema, 'record> Parser<'schema, 'record> {
         Err(ParserError::NotFound)
     }
 
+    #[cfg(feature = "serde")]
+    pub(crate) fn array_bytes(&self, name: &str) -> ParserResult<&'record [u8]> {
+        let property = self.find_property(name)?;
+        match property.property.info {
+            PropertyInfo::Array { .. } => Ok(property.buffer),
+            _ => Err(ParserError::InvalidType),
+        }
+    }
+
     /// Return a property from the event, or an error in case the parsing failed.
     ///
     /// You must explicitly define `T`, the type you want to parse the property into.<br/>

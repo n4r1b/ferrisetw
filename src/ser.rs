@@ -340,6 +340,30 @@ macro_rules! prop_ser_type {
     }};
 }
 
+// ETW packs properties without guaranteeing Rust's alignment for primitive slices.
+macro_rules! prop_ser_array {
+    ($typ:ty, $map:expr, $prop:expr, $parser:expr) => {{
+        let bytes = $parser
+            .array_bytes(&$prop.name)
+            .map_err(serde::ser::Error::custom)?;
+        let mut chunks = bytes.chunks_exact(std::mem::size_of::<$typ>());
+        let values: Vec<$typ> = chunks
+            .by_ref()
+            .map(|chunk| {
+                let mut value = [0u8; std::mem::size_of::<$typ>()];
+                value.copy_from_slice(chunk);
+                <$typ>::from_le_bytes(value)
+            })
+            .collect();
+        if !chunks.remainder().is_empty() {
+            return Err(serde::ser::Error::custom(
+                crate::parser::ParserError::LengthMismatch,
+            ));
+        }
+        $map.serialize_entry(&$prop.name, &values)
+    }};
+}
+
 impl PropHandler {
     fn ser<S>(
         &self,
@@ -368,12 +392,12 @@ impl PropHandler {
             PropHandler::IpAddr => prop_ser_type!(IpAddr, map, prop, parser),
             PropHandler::FileTime => prop_ser_type!(FileTime, map, prop, parser),
             PropHandler::SystemTime => prop_ser_type!(SystemTime, map, prop, parser),
-            PropHandler::ArrayInt16 => prop_ser_type!(&[i16], map, prop, parser),
-            PropHandler::ArrayUInt16 => prop_ser_type!(&[u16], map, prop, parser),
-            PropHandler::ArrayInt32 => prop_ser_type!(&[i32], map, prop, parser),
-            PropHandler::ArrayUInt32 => prop_ser_type!(&[u32], map, prop, parser),
-            PropHandler::ArrayInt64 => prop_ser_type!(&[i64], map, prop, parser),
-            PropHandler::ArrayUInt64 => prop_ser_type!(&[u64], map, prop, parser),
+            PropHandler::ArrayInt16 => prop_ser_array!(i16, map, prop, parser),
+            PropHandler::ArrayUInt16 => prop_ser_array!(u16, map, prop, parser),
+            PropHandler::ArrayInt32 => prop_ser_array!(i32, map, prop, parser),
+            PropHandler::ArrayUInt32 => prop_ser_array!(u32, map, prop, parser),
+            PropHandler::ArrayInt64 => prop_ser_array!(i64, map, prop, parser),
+            PropHandler::ArrayUInt64 => prop_ser_array!(u64, map, prop, parser),
             PropHandler::Null => {
                 let value: Option<usize> = None;
                 map.serialize_entry(&prop.name, &value)
@@ -387,9 +411,9 @@ impl PropHandler {
             }
             PropHandler::ArrayPointer => {
                 if record.pointer_size() == 4 {
-                    prop_ser_type!(&[u32], map, prop, parser)
+                    prop_ser_array!(u32, map, prop, parser)
                 } else {
-                    prop_ser_type!(&[u64], map, prop, parser)
+                    prop_ser_array!(u64, map, prop, parser)
                 }
             }
             PropHandler::Guid => {
@@ -532,3 +556,7 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+#[path = "ser/unaligned_array_tests.rs"]
+mod unaligned_array_tests;
