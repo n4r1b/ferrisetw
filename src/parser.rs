@@ -14,8 +14,13 @@ use crate::schema::Schema;
 use rustc_hash::FxHashMap;
 use std::convert::TryInto;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError};
 use windows::core::GUID;
+use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
+
+#[cfg(test)]
+#[path = "parser/reversed_counted_tests.rs"]
+mod reversed_counted_tests;
 
 /// Parser module errors
 #[derive(Debug)]
@@ -257,7 +262,11 @@ impl<'schema, 'record> Parser<'schema, 'record> {
     }
 
     fn find_property(&self, name: &str) -> ParserResult<PropertySlice<'schema, 'record>> {
-        let mut cache = self.cache.lock().unwrap();
+        // A poisoned cache is safe to reuse: `slices` and `last_cached_offset` only change
+        // together below, after every fallible step for that property, and nothing between the
+        // two updates can panic. A panic while the lock is held therefore leaves both fields
+        // describing the same prefix of the user buffer.
+        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
 
         // We may have extracted this property already
         if let Some(p) = cache.slices.get(name) {
@@ -307,6 +316,15 @@ impl<'schema, 'record> Parser<'schema, 'record> {
         }
 
         Err(ParserError::NotFound)
+    }
+
+    #[cfg(feature = "serde")]
+    pub(crate) fn array_bytes(&self, name: &str) -> ParserResult<&'record [u8]> {
+        let property = self.find_property(name)?;
+        match property.property.info {
+            PropertyInfo::Array { .. } => Ok(property.buffer),
+            _ => Err(ParserError::InvalidType),
+        }
     }
 
     /// Return a property from the event, or an error in case the parsing failed.
@@ -460,7 +478,9 @@ impl private::TryParse<String> for Parser<'_, '_> {
         let prop_slice = self.find_property(name)?;
 
         match prop_slice.property.info {
-            PropertyInfo::Value { in_type, .. } => match in_type {
+            PropertyInfo::Value {
+                in_type, out_type, ..
+            } => match in_type {
                 TdhInType::InTypeUnicodeString => {
                     if prop_slice.buffer.len() % 2 != 0 {
                         return Err(ParserError::PropertyError(
@@ -494,16 +514,33 @@ impl private::TryParse<String> for Parser<'_, '_> {
                     let string = std::str::from_utf8(prop_slice.buffer)?;
                     Ok(string.trim_matches(char::default()).to_string())
                 }
-                TdhInType::InTypeSid => {
-                    let string =
-                        sddl::convert_sid_to_string(prop_slice.buffer.as_ptr() as *const _)?;
-                    Ok(string)
+                TdhInType::InTypeSid => parse_sid(prop_slice.buffer),
+                TdhInType::InTypeWbemSid => {
+                    let flags = self.record.event_flags();
+                    let pointer_size = if flags & 0x20 != 0 {
+                        4
+                    } else if flags & 0x40 != 0 {
+                        8
+                    } else {
+                        std::mem::size_of::<usize>()
+                    };
+                    let sid = prop_slice
+                        .buffer
+                        .get(pointer_size * 2..)
+                        .ok_or(ParserError::LengthMismatch)?;
+                    parse_sid(sid)
                 }
-                TdhInType::InTypeCountedString => unimplemented!(),
+                TdhInType::InTypeCountedString => parse_counted_utf16(prop_slice.buffer, false),
+                TdhInType::InTypeReversedCountedString => {
+                    parse_counted_utf16(prop_slice.buffer, true)
+                }
+                TdhInType::InTypeReversedCountedAnsiString => {
+                    parse_reversed_counted_ansi(prop_slice.buffer, out_type)
+                }
                 TdhInType::InTypeCountedAnsiString => {
                     if prop_slice.buffer.len() < 2 {
                         return Err(ParserError::PropertyError(
-                            "counted string does not have length".into(),
+                            "counted ANSI string does not have length".into(),
                         ));
                     }
                     let str_length = u16::from_le_bytes(
@@ -513,7 +550,7 @@ impl private::TryParse<String> for Parser<'_, '_> {
                     ) as usize;
                     if prop_slice.buffer[std::mem::size_of::<u16>()..].len() < str_length {
                         return Err(ParserError::PropertyError(
-                            "invalid counted string length".into(),
+                            "invalid counted ANSI string length".into(),
                         ));
                     }
                     let string = std::str::from_utf8(
@@ -527,6 +564,102 @@ impl private::TryParse<String> for Parser<'_, '_> {
             _ => Err(ParserError::InvalidType),
         }
     }
+}
+
+/// Decodes a TDH counted UTF-16 string. The byte count is little-endian for ordinary
+/// types and big-endian for reversed types; the text is UTF-16LE in both cases.
+/// Anything after the counted bytes is ignored.
+fn parse_counted_utf16(data: &[u8], reversed: bool) -> ParserResult<String> {
+    if data.len() < 2 {
+        return Err(ParserError::PropertyError(
+            "counted string does not have length".into(),
+        ));
+    }
+    let (prefix, rest) = data.split_at(2);
+    let count = [prefix[0], prefix[1]];
+    let byte_len = usize::from(if reversed {
+        u16::from_be_bytes(count)
+    } else {
+        u16::from_le_bytes(count)
+    });
+    if byte_len % 2 != 0 {
+        return Err(ParserError::PropertyError(
+            "UTF-16 counted string length is not even".into(),
+        ));
+    }
+    let bytes = rest
+        .get(..byte_len)
+        .ok_or_else(|| ParserError::PropertyError("invalid counted string length".into()))?;
+
+    // The event buffer can be unaligned, so code units are assembled from bytes rather than
+    // reinterpreting the buffer as `[u16]`.
+    let units = (0..byte_len)
+        .step_by(2)
+        .map(|i| u16::from_le_bytes([bytes[i], bytes[i + 1]]));
+    Ok(widestring::decode_utf16_lossy(units).collect())
+}
+
+/// WBEM reversed counted ANSI: big-endian byte count followed by that many bytes.
+/// XML, JSON and UTF-8 output types are UTF-8; other output types use the decoding
+/// machine's ANSI code page because the event does not identify its original code page.
+fn parse_reversed_counted_ansi(data: &[u8], out_type: TdhOutType) -> ParserResult<String> {
+    let prefix = data.get(..2).ok_or_else(|| {
+        ParserError::PropertyError("counted ANSI string does not have length".into())
+    })?;
+    let length = usize::from(u16::from_be_bytes([prefix[0], prefix[1]]));
+    let bytes = data
+        .get(2..2 + length)
+        .ok_or_else(|| ParserError::PropertyError("invalid counted ANSI string length".into()))?;
+    if matches!(
+        out_type,
+        TdhOutType::OutTypeUtf8 | TdhOutType::OutTypeJson | TdhOutType::OutTypeXml
+    ) {
+        return Ok(std::str::from_utf8(bytes)?.to_owned());
+    }
+    if bytes.is_empty() {
+        return Ok(String::new());
+    }
+    // SAFETY: input is a valid bounded slice and the first call only queries the required length.
+    let length =
+        unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), bytes, None) };
+    if length == 0 {
+        return Err(ParserError::PropertyError(format!(
+            "ANSI conversion failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    let mut wide = vec![0u16; length as usize];
+    // SAFETY: `wide` has the size returned by the preceding call and both slices are valid.
+    let written = unsafe {
+        MultiByteToWideChar(
+            CP_ACP,
+            MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+            bytes,
+            Some(&mut wide),
+        )
+    };
+    if written == 0 {
+        return Err(ParserError::PropertyError(format!(
+            "ANSI conversion failed: {}",
+            std::io::Error::last_os_error()
+        )));
+    }
+    wide.truncate(written as usize);
+    Ok(String::from_utf16_lossy(&wide))
+}
+
+fn parse_sid(data: &[u8]) -> ParserResult<String> {
+    let header = data.get(..8).ok_or(ParserError::LengthMismatch)?;
+    let length = 8 + usize::from(header[1]) * 4;
+    let sid = data.get(..length).ok_or(ParserError::LengthMismatch)?;
+    // The event buffer can be unaligned; SID sub-authorities require u32 alignment.
+    let mut aligned = vec![0u32; (length + 3) / 4];
+    for (index, chunk) in sid.chunks(4).enumerate() {
+        let mut bytes = [0u8; 4];
+        bytes[..chunk.len()].copy_from_slice(chunk);
+        aligned[index] = u32::from_ne_bytes(bytes);
+    }
+    Ok(sddl::convert_sid_to_string(aligned.as_ptr() as *const _)?)
 }
 
 impl private::TryParse<GUID> for Parser<'_, '_> {
@@ -544,9 +677,9 @@ impl private::TryParse<GUID> for Parser<'_, '_> {
                 }
 
                 Ok(GUID {
-                    data1: u32::from_ne_bytes(prop_slice.buffer[0..4].try_into()?),
-                    data2: u16::from_ne_bytes(prop_slice.buffer[4..6].try_into()?),
-                    data3: u16::from_be_bytes(prop_slice.buffer[6..8].try_into()?),
+                    data1: u32::from_le_bytes(prop_slice.buffer[0..4].try_into()?),
+                    data2: u16::from_le_bytes(prop_slice.buffer[4..6].try_into()?),
+                    data3: u16::from_le_bytes(prop_slice.buffer[6..8].try_into()?),
                     data4: prop_slice.buffer[8..].try_into()?,
                 })
             }
@@ -706,3 +839,319 @@ impl private::TryParse<Vec<u8>> for Parser<'_, '_> {
 
 // TODO: Implement SocketAddress
 // TODO: Study if we can use primitive types for HexInt64, HexInt32 and Pointer
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::System::Diagnostics::Etw::EVENT_RECORD;
+
+    fn parse_sid_property(data: &[u8], in_type: TdhInType, flags: u16) -> ParserResult<String> {
+        let mut raw_record = EVENT_RECORD::default();
+        raw_record.UserData = data.as_ptr() as *const _ as *mut _;
+        raw_record.UserDataLength = data.len() as u16;
+        raw_record.EventHeader.Flags = flags;
+        let record = EventRecord(raw_record);
+        let property = Property {
+            name: "Sid".to_owned(),
+            flags: Default::default(),
+            info: PropertyInfo::Value {
+                in_type,
+                out_type: TdhOutType::default(),
+                length: PropertyLength::Length(data.len() as u16),
+            },
+        };
+        let parser = Parser {
+            properties: std::slice::from_ref(&property),
+            record: &record,
+            cache: Mutex::new(CachedSlices::default()),
+        };
+        parser.try_parse::<String>("Sid")
+    }
+
+    #[test]
+    fn wbem_sid_uses_event_pointer_width() {
+        let sid = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+        for (flags, prefix) in [(0x20, 8), (0x40, 16)] {
+            let mut data = vec![0; prefix];
+            data.extend_from_slice(&sid);
+            assert_eq!(
+                parse_sid_property(&data, TdhInType::InTypeWbemSid, flags).unwrap(),
+                "S-1-5-32-544"
+            );
+        }
+    }
+
+    #[test]
+    fn wbem_sid_rejects_truncated_sid() {
+        let sid = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+        for (flags, prefix) in [(0x20, 8), (0x40, 16)] {
+            for len in 0..sid.len() {
+                let mut data = vec![0; prefix];
+                data.extend_from_slice(&sid[..len]);
+                assert!(parse_sid_property(&data, TdhInType::InTypeWbemSid, flags).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn wbem_sid_rejects_truncated_prefix() {
+        for (flags, prefix) in [(0x20, 8), (0x40, 16)] {
+            for len in 1..prefix {
+                let data = vec![0; len];
+                assert!(matches!(
+                    parse_sid_property(&data, TdhInType::InTypeWbemSid, flags),
+                    Err(ParserError::LengthMismatch)
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn sid_rejects_truncated_subauthorities() {
+        let sid = [1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+        for len in 1..sid.len() {
+            assert!(parse_sid_property(&sid[..len], TdhInType::InTypeSid, 0).is_err());
+        }
+        assert_eq!(
+            parse_sid_property(&sid, TdhInType::InTypeSid, 0).unwrap(),
+            "S-1-5-32-544"
+        );
+    }
+
+    fn with_guid_parser(data: &[u8], in_type: TdhInType, check: impl FnOnce(&Parser<'_, '_>)) {
+        let mut raw_record = EVENT_RECORD::default();
+        raw_record.UserData = data.as_ptr() as *const _ as *mut _;
+        raw_record.UserDataLength = data.len() as u16;
+
+        let record = EventRecord(raw_record);
+        let property = Property {
+            name: "Guid".to_owned(),
+            flags: Default::default(),
+            info: PropertyInfo::Value {
+                in_type,
+                out_type: TdhOutType::OutTypeGuid,
+                length: PropertyLength::Length(data.len() as u16),
+            },
+        };
+        let parser = Parser {
+            properties: std::slice::from_ref(&property),
+            record: &record,
+            cache: Mutex::new(CachedSlices::default()),
+        };
+
+        check(&parser);
+    }
+
+    #[test]
+    fn guid_property_uses_windows_little_endian_layout() {
+        let data = [
+            0x40, 0xfc, 0x29, 0x6b, 0x47, 0xca, 0x67, 0x10, 0xb3, 0x1d, 0x00, 0xdd, 0x01, 0x06,
+            0x62, 0xda,
+        ];
+
+        with_guid_parser(&data, TdhInType::InTypeGuid, |parser| {
+            assert_eq!(
+                parser.try_parse::<GUID>("Guid").unwrap(),
+                GUID::from_u128(0x6b29_fc40_ca47_1067_b31d_00dd010662da),
+            );
+        });
+    }
+
+    #[test]
+    fn guid_property_rejects_non_guid_type() {
+        let data = [0; 16];
+
+        with_guid_parser(&data, TdhInType::InTypeUInt32, |parser| {
+            assert!(matches!(
+                parser.try_parse::<GUID>("Guid"),
+                Err(ParserError::InvalidType)
+            ));
+        });
+    }
+
+    #[test]
+    fn guid_property_rejects_non_sixteen_byte_payload() {
+        for data in [&[0; 15][..], &[0; 17][..]] {
+            with_guid_parser(data, TdhInType::InTypeGuid, |parser| {
+                assert!(matches!(
+                    parser.try_parse::<GUID>("Guid"),
+                    Err(ParserError::LengthMismatch)
+                ));
+            });
+        }
+    }
+
+    fn parse_counted_string_property(data: &[u8]) -> ParserResult<String> {
+        let record = EventRecord(EVENT_RECORD {
+            UserData: data.as_ptr() as *mut _,
+            UserDataLength: data.len() as u16,
+            ..Default::default()
+        });
+        let property = Property {
+            name: "Str".to_owned(),
+            flags: Default::default(),
+            info: PropertyInfo::Value {
+                in_type: TdhInType::InTypeCountedString,
+                out_type: TdhOutType::OutTypeString,
+                length: PropertyLength::Length(data.len() as u16),
+            },
+        };
+        let parser = Parser {
+            properties: std::slice::from_ref(&property),
+            record: &record,
+            cache: Mutex::new(CachedSlices::default()),
+        };
+        parser.try_parse::<String>("Str")
+    }
+
+    fn counted_utf16(s: &str) -> Vec<u8> {
+        let units: Vec<u16> = s.encode_utf16().collect();
+        let mut data = ((units.len() * 2) as u16).to_le_bytes().to_vec();
+        data.extend(units.iter().flat_map(|u| u.to_le_bytes()));
+        data
+    }
+
+    #[test]
+    fn counted_string_decodes_non_bmp_text() {
+        let text = "caf\u{e9} \u{1f980}";
+        assert_eq!(
+            parse_counted_string_property(&counted_utf16(text)).unwrap(),
+            text
+        );
+    }
+
+    #[test]
+    fn counted_string_decodes_empty_string() {
+        assert_eq!(parse_counted_string_property(&[0, 0]).unwrap(), "");
+    }
+
+    #[test]
+    fn counted_string_rejects_truncated_length_prefix() {
+        assert!(matches!(
+            parse_counted_string_property(&[4]),
+            Err(ParserError::PropertyError(_))
+        ));
+    }
+
+    #[test]
+    fn counted_string_rejects_length_beyond_data() {
+        let mut data = counted_utf16("abc");
+        data[0] += 2;
+        assert!(matches!(
+            parse_counted_string_property(&data),
+            Err(ParserError::PropertyError(_))
+        ));
+    }
+
+    #[test]
+    fn counted_string_rejects_odd_byte_length() {
+        let mut data = counted_utf16("abc");
+        data[0] -= 1;
+        assert!(matches!(
+            parse_counted_string_property(&data),
+            Err(ParserError::PropertyError(_))
+        ));
+    }
+
+    #[test]
+    fn counted_string_ignores_bytes_after_declared_length() {
+        let mut data = counted_utf16("ab");
+        data.extend("cd".encode_utf16().flat_map(|u| u.to_le_bytes()));
+        assert_eq!(parse_counted_string_property(&data).unwrap(), "ab");
+    }
+
+    #[test]
+    fn property_cache_recovers_poisoned_lock() {
+        let data = 7u32.to_le_bytes();
+        let record = EventRecord(EVENT_RECORD {
+            UserData: data.as_ptr() as *mut _,
+            UserDataLength: data.len() as u16,
+            ..Default::default()
+        });
+        let property = Property {
+            name: "Value".to_owned(),
+            flags: Default::default(),
+            info: PropertyInfo::Value {
+                in_type: TdhInType::InTypeUInt32,
+                out_type: TdhOutType::default(),
+                length: PropertyLength::Length(data.len() as u16),
+            },
+        };
+        let parser = Parser {
+            properties: std::slice::from_ref(&property),
+            record: &record,
+            cache: Mutex::new(CachedSlices::default()),
+        };
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = parser.cache.lock().unwrap();
+            panic!("poison the property cache lock");
+        }));
+        assert!(parser.cache.is_poisoned());
+
+        assert_eq!(parser.try_parse::<u32>("Value").unwrap(), 7);
+    }
+
+    #[test]
+    fn populated_property_cache_recovers_poisoned_lock() {
+        let data: Vec<u8> = [11u32, 22, 33]
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect();
+        let record = EventRecord(EVENT_RECORD {
+            UserData: data.as_ptr() as *mut _,
+            UserDataLength: data.len() as u16,
+            ..Default::default()
+        });
+        let properties: Vec<Property> = ["First", "Second", "Third"]
+            .iter()
+            .map(|name| Property {
+                name: (*name).to_owned(),
+                flags: Default::default(),
+                info: PropertyInfo::Value {
+                    in_type: TdhInType::InTypeUInt32,
+                    out_type: TdhOutType::default(),
+                    length: PropertyLength::Length(4),
+                },
+            })
+            .collect();
+        let parser = Parser {
+            properties: &properties,
+            record: &record,
+            cache: Mutex::new(CachedSlices::default()),
+        };
+
+        assert_eq!(parser.try_parse::<u32>("First").unwrap(), 11);
+
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _guard = parser.cache.lock().unwrap();
+            panic!("poison the property cache lock");
+        }));
+        assert!(parser.cache.is_poisoned());
+
+        // "Third" is parsed from the recovered offset, past the uncached "Second".
+        assert_eq!(parser.try_parse::<u32>("Third").unwrap(), 33);
+        assert_eq!(parser.try_parse::<u32>("Second").unwrap(), 22);
+        assert_eq!(parser.try_parse::<u32>("First").unwrap(), 11);
+    }
+}
+
+#[cfg(test)]
+#[path = "parser/reversed_ansi_out_type_tests.rs"]
+mod reversed_ansi_out_type_tests;
+
+#[cfg(all(test, feature = "serde"))]
+pub(crate) fn parser_for_test_property<'schema, 'record>(
+    record: &'record EventRecord,
+    property: &'schema Property,
+) -> Parser<'schema, 'record> {
+    Parser {
+        properties: std::slice::from_ref(property),
+        record,
+        cache: Mutex::new(CachedSlices::default()),
+    }
+}
+
+#[cfg(test)]
+#[path = "parser/afd_probe.rs"]
+mod afd_probe;

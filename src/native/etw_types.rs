@@ -82,6 +82,7 @@ bitflags! {
     /// Logging Mode constants that applies to a general trace
     ///
     /// This is a subset of <https://learn.microsoft.com/en-us/windows/win32/etw/logging-mode-constants>
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct LoggingMode: u32 {
         // Commented values only apply to DumpFileLoggingMod
 
@@ -113,12 +114,25 @@ bitflags! {
     }
 }
 
+impl LoggingMode {
+    /// Constructs flags from their raw bits, preserving every bit.
+    ///
+    /// # Safety
+    /// The caller must ensure that all bits correspond to defined flags or
+    /// that any extra bits are valid for this flag type.
+    #[inline]
+    pub const unsafe fn from_bits_unchecked(bits: u32) -> Self {
+        Self::from_bits_retain(bits)
+    }
+}
+
 bitflags! {
     /// Logging Mode constants that applies to a dump file.
     ///
     /// This is a subset of <https://learn.microsoft.com/en-us/windows/win32/etw/logging-mode-constants>
     ///
     /// See the documentation of [`crate::trace::TraceBuilder::set_etl_dump_file`] for more info.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
     pub struct DumpFileLoggingMode: u32 {
         // Commented values only apply to LoggingMode
 
@@ -165,6 +179,18 @@ bitflags! {
         // EVENT_TRACE_INDEPENDENT_SESSION_MODE
         // EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING
         // EVENT_TRACE_ADDTO_TRIAGE_DUMP
+    }
+}
+
+impl DumpFileLoggingMode {
+    /// Constructs flags from their raw bits, preserving every bit.
+    ///
+    /// # Safety
+    /// The caller must ensure that all bits correspond to defined flags or
+    /// that any extra bits are valid for this flag type.
+    #[inline]
+    pub const unsafe fn from_bits_unchecked(bits: u32) -> Self {
+        Self::from_bits_retain(bits)
     }
 }
 
@@ -329,6 +355,7 @@ impl<'callbackdata> EventTraceLogfile<'callbackdata> {
         callback_data: &'callbackdata Box<Arc<CallbackData>>,
         subscription_source: SubscriptionSource,
         callback: unsafe extern "system" fn(*mut Etw::EVENT_RECORD),
+        raw_timestamps: bool,
     ) -> Self {
         let not_really_mut_ptr =
             callback_data.as_ref() as *const Arc<CallbackData> as *const c_void as *mut c_void; // That's kind-of fine because the user context is _not supposed_ to be changed by Windows APIs
@@ -347,6 +374,12 @@ impl<'callbackdata> EventTraceLogfile<'callbackdata> {
             lifetime: PhantomData,
         };
 
+        let raw_mode = if raw_timestamps {
+            Etw::PROCESS_TRACE_MODE_RAW_TIMESTAMP
+        } else {
+            0
+        };
+
         // What should we subscribe to?
         match &mut log_file.owned_subscription_source {
             SubscriptionSource::RealTimeSession(wide_logger_name) => {
@@ -354,14 +387,15 @@ impl<'callbackdata> EventTraceLogfile<'callbackdata> {
 
                 log_file.native.Anonymous1 = Etw::EVENT_TRACE_LOGFILEW_0 {
                     ProcessTraceMode: Etw::PROCESS_TRACE_MODE_REAL_TIME
-                        | Etw::PROCESS_TRACE_MODE_EVENT_RECORD, // In case you really want to use PROCESS_TRACE_MODE_RAW_TIMESTAMP, please review EventRecord::timestamp(), which could not be valid anymore
+                        | Etw::PROCESS_TRACE_MODE_EVENT_RECORD
+                        | raw_mode,
                 };
             }
             SubscriptionSource::FromFile(wide_file_name) => {
                 log_file.native.LogFileName = PWSTR(wide_file_name.as_mut_ptr());
 
                 log_file.native.Anonymous1 = Etw::EVENT_TRACE_LOGFILEW_0 {
-                    ProcessTraceMode: Etw::PROCESS_TRACE_MODE_EVENT_RECORD, // In case you really want to use PROCESS_TRACE_MODE_RAW_TIMESTAMP, please review EventRecord::timestamp(), which could not be valid anymore
+                    ProcessTraceMode: Etw::PROCESS_TRACE_MODE_EVENT_RECORD | raw_mode,
                 };
             }
         }
@@ -464,3 +498,75 @@ impl From<Etw::DECODING_SOURCE> for DecodingSource {
 // Safe cast (EVENT_HEADER_FLAG_32_BIT_HEADER = 32)
 #[doc(hidden)]
 pub const EVENT_HEADER_FLAG_32_BIT_HEADER: u16 = Etw::EVENT_HEADER_FLAG_32_BIT_HEADER as u16;
+
+const PERF_MASK_INDEX: u32 = 0xe000_0000;
+const PERF_MASK_INDEX_SHIFT: u32 = 29;
+const PERF_MASK_GROUP: u32 = !PERF_MASK_INDEX;
+const PERF_NUM_MASKS: usize = 8;
+
+/// Kernel group mask, as passed to `TraceSetInformation(TraceSystemTraceEnableFlagsInfo)`
+///
+/// `masks[0]` holds the classic `EVENT_TRACE_PROPERTIES::EnableFlags`. A `PERFINFO_MASK` value
+/// encodes the index of the mask it belongs to in its top 3 bits, and the bits to set in that mask
+/// in the remaining ones.
+#[allow(non_camel_case_types)]
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct PERFINFO_GROUPMASK {
+    pub masks: [u32; PERF_NUM_MASKS],
+}
+
+impl PERFINFO_GROUPMASK {
+    /// Build a group mask whose first mask holds the given `EnableFlags`
+    pub fn with_enable_flags(enable_flags: u32) -> Self {
+        let mut gm = Self::default();
+        gm.masks[0] = enable_flags;
+        gm
+    }
+
+    /// Equivalent of the `PERFINFO_OR_GROUP_WITH_GROUPMASK` macro
+    pub fn or_assign_with_groupmask(&mut self, group: u32) {
+        let index = ((group & PERF_MASK_INDEX) >> PERF_MASK_INDEX_SHIFT) as usize;
+        self.masks[index] |= group & PERF_MASK_GROUP;
+    }
+}
+
+#[cfg(test)]
+mod groupmask_test {
+    use super::PERFINFO_GROUPMASK;
+
+    #[test]
+    fn enable_flags_go_to_first_mask() {
+        let gm = PERFINFO_GROUPMASK::with_enable_flags(0xffff_ffff);
+        assert_eq!(gm.masks, [0xffff_ffff, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn group_is_split_into_index_and_bits() {
+        let mut gm = PERFINFO_GROUPMASK::default();
+        // PERF_OB_HANDLE
+        gm.or_assign_with_groupmask(0x8000_0040);
+        assert_eq!(gm.masks, [0, 0, 0, 0, 0x40, 0, 0, 0]);
+
+        gm.or_assign_with_groupmask(0xe000_0001);
+        assert_eq!(gm.masks, [0, 0, 0, 0, 0x40, 0, 0, 1]);
+    }
+
+    #[test]
+    fn groups_with_same_index_are_combined() {
+        let mut gm = PERFINFO_GROUPMASK::with_enable_flags(0x4);
+        gm.or_assign_with_groupmask(0x2000_0001);
+        gm.or_assign_with_groupmask(0x2000_0100);
+        gm.or_assign_with_groupmask(0x0000_0010);
+        assert_eq!(gm.masks, [0x14, 0x101, 0, 0, 0, 0, 0, 0]);
+    }
+
+    #[test]
+    fn has_native_layout() {
+        assert_eq!(std::mem::size_of::<PERFINFO_GROUPMASK>(), 32);
+    }
+}
+
+#[cfg(test)]
+#[path = "etw_types/raw_mode_tests.rs"]
+mod raw_mode_tests;

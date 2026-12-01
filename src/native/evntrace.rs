@@ -6,22 +6,22 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use once_cell::sync::Lazy;
 
 use widestring::U16CStr;
 use windows::core::GUID;
 use windows::core::PCWSTR;
+use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows::Win32::Foundation::ERROR_CTX_CLOSE_PENDING;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Foundation::FILETIME;
-use windows::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_WMI_INSTANCE_NOT_FOUND};
 use windows::Win32::System::Diagnostics::Etw;
-use windows::Win32::System::Diagnostics::Etw::{
-    EVENT_CONTROL_CODE_ENABLE_PROVIDER, EVENT_TRACE_CONTROL_QUERY,
-};
-use windows::Win32::System::Diagnostics::Etw::{EVENT_TRACE_CONTROL_STOP, TRACE_QUERY_INFO_CLASS};
+use windows::Win32::System::Diagnostics::Etw::TraceSetInformation;
+use windows::Win32::System::Diagnostics::Etw::TraceSystemTraceEnableFlagsInfo;
+use windows::Win32::System::Diagnostics::Etw::EVENT_CONTROL_CODE_ENABLE_PROVIDER;
+use windows::Win32::System::Diagnostics::Etw::TRACE_QUERY_INFO_CLASS;
 
 use super::etw_types::*;
 use crate::native::etw_types::event_record::EventRecord;
@@ -62,6 +62,55 @@ pub(crate) type EvntraceNativeResult<T> = Result<T, EvntraceNativeError>;
 ///       Maybe also setting the BufferCallback in EVENT_TRACE_LOGFILEW may help us.
 ///       That's <https://github.com/n4r1b/ferrisetw/issues/62>
 static UNIQUE_VALID_CONTEXTS: UniqueValidContexts = UniqueValidContexts::new();
+
+#[cfg(test)]
+mod startup_tests {
+    use super::*;
+    use crate::trace::callback_data::RealTimeCallbackData;
+    use widestring::U16CString;
+
+    #[test]
+    fn failed_open_trace_removes_callback_context() {
+        let callback = Box::new(Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
+            crate::trace::TraceKind::User,
+        ))));
+        let context = callback.as_ref() as *const Arc<CallbackData> as *const c_void;
+        let missing = U16CString::from_str(format!(
+            "ferrisetw-missing-{}-{}.etl",
+            std::process::id(),
+            crate::utils::rand_string()
+        ))
+        .unwrap();
+        let result = open_trace(SubscriptionSource::FromFile(missing), &callback);
+        let still_registered = UNIQUE_VALID_CONTEXTS.is_valid(context);
+        if still_registered {
+            UNIQUE_VALID_CONTEXTS.remove(context);
+        }
+        assert!(matches!(result, Err(EvntraceNativeError::IoError(_))));
+        assert!(
+            !still_registered,
+            "failed OpenTraceW left its context registered"
+        );
+    }
+
+    #[test]
+    fn duplicate_open_does_not_remove_existing_context() {
+        let callback = Box::new(Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
+            crate::trace::TraceKind::User,
+        ))));
+        let context = callback.as_ref() as *const Arc<CallbackData> as *const c_void;
+        assert!(UNIQUE_VALID_CONTEXTS.insert(context).is_ok());
+        let missing = U16CString::from_str("ferrisetw-nonexistent.etl").unwrap();
+        let result = open_trace(SubscriptionSource::FromFile(missing), &callback);
+        let still_registered = UNIQUE_VALID_CONTEXTS.is_valid(context);
+        UNIQUE_VALID_CONTEXTS.remove(context);
+        assert!(matches!(result, Err(EvntraceNativeError::AlreadyExist)));
+        assert!(
+            still_registered,
+            "duplicate open removed the existing context"
+        );
+    }
+}
 struct UniqueValidContexts(Lazy<Mutex<HashSet<u64>>>);
 enum ContextError {
     AlreadyExist,
@@ -71,20 +120,26 @@ impl UniqueValidContexts {
     pub const fn new() -> Self {
         Self(Lazy::new(|| Mutex::new(HashSet::new())))
     }
+    /// The set stays consistent even if a thread panicked while holding the lock, so a poisoned
+    /// lock is recovered rather than propagated.
+    fn contexts(&self) -> MutexGuard<'_, HashSet<u64>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
     /// Insert if it did not exist previously
     fn insert(&self, ctx_ptr: *const c_void) -> Result<(), ContextError> {
-        match self.0.lock().unwrap().insert(ctx_ptr as u64) {
+        match self.contexts().insert(ctx_ptr as u64) {
             true => Ok(()),
             false => Err(ContextError::AlreadyExist),
         }
     }
 
     fn remove(&self, ctx_ptr: *const c_void) {
-        self.0.lock().unwrap().remove(&(ctx_ptr as u64));
+        self.contexts().remove(&(ctx_ptr as u64));
     }
 
     pub fn is_valid(&self, ctx_ptr: *const c_void) -> bool {
-        self.0.lock().unwrap().contains(&(ctx_ptr as u64))
+        self.contexts().contains(&(ctx_ptr as u64))
     }
 }
 
@@ -205,10 +260,24 @@ pub(crate) fn open_trace(
     subscription_source: SubscriptionSource,
     callback_data: &Box<Arc<CallbackData>>,
 ) -> EvntraceNativeResult<TraceHandle> {
-    let mut log_file =
-        EventTraceLogfile::create(callback_data, subscription_source, trace_callback_thunk);
+    open_trace_with_mode(subscription_source, callback_data, false)
+}
 
-    if let Err(ContextError::AlreadyExist) = UNIQUE_VALID_CONTEXTS.insert(log_file.context_ptr()) {
+#[allow(clippy::borrowed_box)]
+pub(crate) fn open_trace_with_mode(
+    subscription_source: SubscriptionSource,
+    callback_data: &Box<Arc<CallbackData>>,
+    raw_timestamps: bool,
+) -> EvntraceNativeResult<TraceHandle> {
+    let mut log_file = EventTraceLogfile::create(
+        callback_data,
+        subscription_source,
+        trace_callback_thunk,
+        raw_timestamps,
+    );
+
+    let context = log_file.context_ptr();
+    if let Err(ContextError::AlreadyExist) = UNIQUE_VALID_CONTEXTS.insert(context) {
         // That's probably possible to get multiple handles to the same trace, by opening them multiple times.
         // But that's left as a future TODO. Making things right and safe is difficult enough with a single opening of the trace already.
         return Err(EvntraceNativeError::AlreadyExist);
@@ -224,7 +293,9 @@ pub(crate) fn open_trace(
     };
 
     if filter_invalid_trace_handles(trace_handle).is_none() {
-        Err(EvntraceNativeError::IoError(std::io::Error::last_os_error()))
+        let error = std::io::Error::last_os_error();
+        UNIQUE_VALID_CONTEXTS.remove(context);
+        Err(EvntraceNativeError::IoError(error))
     } else {
         Ok(trace_handle)
     }
@@ -268,6 +339,70 @@ pub(crate) fn enable_provider(
                 EvntraceNativeError::IoError(std::io::Error::from_raw_os_error(err.code().0))
             })
         }
+    }
+}
+
+/// Set the full kernel group mask (including extended groups) of a kernel trace
+///
+/// This is not supported before Windows 8.
+pub(crate) fn set_kernel_group_mask(
+    control_handle: ControlHandle,
+    group_mask: &PERFINFO_GROUPMASK,
+) -> EvntraceNativeResult<()> {
+    match filter_invalid_control_handle(control_handle) {
+        None => Err(EvntraceNativeError::InvalidHandle),
+        Some(handle) => {
+            let res = unsafe {
+                TraceSetInformation(
+                    handle,
+                    TraceSystemTraceEnableFlagsInfo,
+                    group_mask as *const PERFINFO_GROUPMASK as *const c_void,
+                    std::mem::size_of::<PERFINFO_GROUPMASK>() as u32,
+                )
+            };
+
+            if res == ERROR_SUCCESS {
+                Ok(())
+            } else {
+                Err(EvntraceNativeError::IoError(
+                    std::io::Error::from_raw_os_error(res.0 as i32),
+                ))
+            }
+        }
+    }
+}
+
+/// Enable stack tracing for the specified classic kernel events.
+pub(crate) fn set_kernel_stack_tracing(
+    control_handle: ControlHandle,
+    events: &[crate::trace::KernelStackEvent],
+) -> EvntraceNativeResult<()> {
+    let handle =
+        filter_invalid_control_handle(control_handle).ok_or(EvntraceNativeError::InvalidHandle)?;
+    let native: Vec<Etw::CLASSIC_EVENT_ID> = events
+        .iter()
+        .map(|event| Etw::CLASSIC_EVENT_ID {
+            EventGuid: event.guid,
+            Type: event.opcode,
+            Reserved: [0; 7],
+        })
+        .collect();
+    // SAFETY: native is a live, contiguous array of CLASSIC_EVENT_ID values and
+    // the builder validates the maximum of 256 entries before opening a session.
+    let status = unsafe {
+        TraceSetInformation(
+            handle,
+            Etw::TraceStackTracingInfo,
+            native.as_ptr().cast(),
+            (native.len() * std::mem::size_of::<Etw::CLASSIC_EVENT_ID>()) as u32,
+        )
+    };
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(EvntraceNativeError::IoError(
+            std::io::Error::from_raw_os_error(status.0 as i32),
+        ))
     }
 }
 
@@ -395,4 +530,31 @@ pub(crate) fn query_info(class: TraceInformation, buf: &mut [u8]) -> EvntraceNat
     result.map_err(|err| {
         EvntraceNativeError::IoError(std::io::Error::from_raw_os_error(err.code().0))
     })
+}
+
+#[cfg(test)]
+mod context_tests {
+    use super::*;
+
+    #[test]
+    fn poisoned_contexts_lock_is_recovered() {
+        let contexts = UniqueValidContexts::new();
+        let ctx = 0x1000 as *const c_void;
+        assert!(contexts.insert(ctx).is_ok());
+
+        let _ = std::panic::catch_unwind(|| {
+            let _guard = contexts.0.lock().unwrap();
+            panic!("poison the contexts lock");
+        });
+        assert!(contexts.0.is_poisoned());
+
+        assert!(contexts.is_valid(ctx));
+        assert!(matches!(
+            contexts.insert(ctx),
+            Err(ContextError::AlreadyExist)
+        ));
+        contexts.remove(ctx);
+        assert!(!contexts.is_valid(ctx));
+        assert!(contexts.insert(ctx).is_ok());
+    }
 }

@@ -5,7 +5,7 @@ use crate::native::etw_types::event_record::EventRecord;
 use crate::native::pla;
 use crate::schema_locator::SchemaLocator;
 
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, PoisonError, RwLock};
 use windows::core::GUID;
 
 pub(crate) mod event_filter;
@@ -44,6 +44,8 @@ pub struct Provider {
     trace_flags: TraceFlags,
     /// Provider kernel flags, only apply to KernelProvider
     kernel_flags: u32,
+    /// Provider kernel group mask, only apply to KernelProvider
+    kernel_group_mask: u32,
     /// Provider filters
     filters: Vec<EventFilter>,
     /// Callbacks that will receive events from this Provider
@@ -60,6 +62,7 @@ pub struct ProviderBuilder {
     level: u8,
     trace_flags: TraceFlags,
     kernel_flags: u32,
+    kernel_group_mask: u32,
     filters: Vec<EventFilter>,
     callbacks: Arc<RwLock<Vec<crate::EtwCallback>>>,
 }
@@ -73,8 +76,16 @@ impl std::fmt::Debug for ProviderBuilder {
             .field("level", &self.level)
             .field("trace_flags", &self.trace_flags)
             .field("kernel_flags", &self.kernel_flags)
+            .field("kernel_group_mask", &self.kernel_group_mask)
             .field("filters", &self.filters)
-            .field("n_callbacks", &self.callbacks.read().unwrap().len())
+            .field(
+                "n_callbacks",
+                &self
+                    .callbacks
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+            )
             .finish()
     }
 }
@@ -83,8 +94,7 @@ impl std::fmt::Debug for ProviderBuilder {
 impl Provider {
     /// Create a Provider defined by its GUID
     ///
-    /// Many types [implement `Into<GUID>`](https://microsoft.github.io/windows-docs-rs/doc/windows/core/struct.GUID.html#trait-implementations)
-    /// and are acceptable as argument: `GUID` themselves, but also `&str`, etc.
+    /// Pass either a `GUID` or a `u128` value.
     pub fn by_guid<G: Into<GUID>>(guid: G) -> ProviderBuilder {
         ProviderBuilder {
             guid: guid.into(),
@@ -93,6 +103,7 @@ impl Provider {
             level: 5,
             trace_flags: TraceFlags::empty(),
             kernel_flags: 0,
+            kernel_group_mask: 0,
             filters: Vec::new(),
             callbacks: Arc::new(RwLock::new(Vec::new())),
         }
@@ -105,6 +116,15 @@ impl Provider {
         let mut builder = Self::by_guid(kernel_provider.guid);
         builder.kernel_flags = kernel_provider.flags;
         builder
+    }
+
+    /// Create a Kernel Provider that is enabled by a group mask
+    ///
+    /// See [`crate::provider::kernel_providers::KernelGroupMaskProvider`] and [`ProviderBuilder::kernel_group_mask`].
+    pub fn kernel_with_group_mask(
+        kernel_provider: &kernel_providers::KernelGroupMaskProvider,
+    ) -> ProviderBuilder {
+        Self::by_guid(kernel_provider.guid).kernel_group_mask(kernel_provider.group_mask)
     }
 
     /// Create a Provider defined by its name.
@@ -146,6 +166,9 @@ impl Provider {
     pub fn kernel_flags(&self) -> u32 {
         self.kernel_flags
     }
+    pub fn kernel_group_mask(&self) -> u32 {
+        self.kernel_group_mask
+    }
     pub fn filters(&self) -> &[EventFilter] {
         &self.filters
     }
@@ -166,8 +189,16 @@ impl std::fmt::Debug for Provider {
             .field("level", &self.level)
             .field("trace_flags", &self.trace_flags)
             .field("kernel_flags", &self.kernel_flags)
+            .field("kernel_group_mask", &self.kernel_group_mask)
             .field("filters", &self.filters)
-            .field("callbacks", &self.callbacks.read().unwrap().len())
+            .field(
+                "callbacks",
+                &self
+                    .callbacks
+                    .read()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .len(),
+            )
             .finish()
     }
 }
@@ -179,7 +210,8 @@ impl ProviderBuilder {
     /// # Example
     /// ```
     /// # use ferrisetw::provider::Provider;
-    /// let my_provider = Provider::by_guid("1EDEEE53-0AFE-4609-B846-D8C0B2075B1F").any(0xf0010000000003ff).build();
+    /// # use windows::core::GUID;
+    /// let my_provider = Provider::by_guid(GUID::from_u128(0x1edeee530afe4609b846d8c0b2075b1f)).any(0xf0010000000003ff).build();
     /// ```
     pub fn any(mut self, any: u64) -> Self {
         self.any = any;
@@ -192,7 +224,8 @@ impl ProviderBuilder {
     /// # Example
     /// ```
     /// # use ferrisetw::provider::Provider;
-    /// let my_provider = Provider::by_guid("1EDEEE53-0AFE-4609-B846-D8C0B2075B1F").all(0x4000000000000000).build();
+    /// # use windows::core::GUID;
+    /// let my_provider = Provider::by_guid(GUID::from_u128(0x1edeee530afe4609b846d8c0b2075b1f)).all(0x4000000000000000).build();
     /// ```
     pub fn all(mut self, all: u64) -> Self {
         self.all = all;
@@ -204,13 +237,14 @@ impl ProviderBuilder {
     /// # Example
     /// ```
     /// # use ferrisetw::provider::{Provider};
+    /// # use windows::core::GUID;
     /// // LogAlways (0x0)
     /// // Critical (0x1)
     /// // Error (0x2)
     /// // Warning (0x3)
     /// // Information (0x4)
     /// // Verbose (0x5)
-    /// let my_provider = Provider::by_guid("1EDEEE53-0AFE-4609-B846-D8C0B2075B1F").level(0x5).build();
+    /// let my_provider = Provider::by_guid(GUID::from_u128(0x1edeee530afe4609b846d8c0b2075b1f)).level(0x5).build();
     /// ```
     pub fn level(mut self, level: u8) -> Self {
         self.level = level;
@@ -223,10 +257,35 @@ impl ProviderBuilder {
     /// # Example
     /// ```
     /// # use ferrisetw::provider::{Provider, TraceFlags};
-    /// let my_provider = Provider::by_guid("1EDEEE53-0AFE-4609-B846-D8C0B2075B1F").trace_flags(TraceFlags::EVENT_ENABLE_PROPERTY_SID).build();
+    /// # use windows::core::GUID;
+    /// let my_provider = Provider::by_guid(GUID::from_u128(0x1edeee530afe4609b846d8c0b2075b1f)).trace_flags(TraceFlags::EVENT_ENABLE_PROPERTY_SID).build();
     /// ```
     pub fn trace_flags(mut self, trace_flags: TraceFlags) -> Self {
         self.trace_flags = trace_flags;
+        self
+    }
+
+    /// Set the kernel group mask (a `PERFINFO_MASK`) of a kernel Provider
+    ///
+    /// Some kernel events cannot be enabled with [`kernel_providers::KernelProvider::flags`] (`EnableFlags`),
+    /// but need a bit in one of the extended group masks. The top 3 bits of `group_mask` are the index
+    /// of the mask, the other bits are the groups to enable in it.
+    /// To enable groups from several masks, enable several Providers.
+    ///
+    /// When a kernel trace has at least one Provider with a group mask, starting it calls
+    /// `TraceSetInformation(TraceSystemTraceEnableFlagsInfo)`, which requires Windows 8 or later.
+    /// This has no effect on user traces.
+    ///
+    /// # Example
+    /// ```
+    /// # use ferrisetw::provider::{kernel_providers, Provider};
+    /// // Same as `Provider::kernel_with_group_mask(&kernel_providers::OBJECT_MANAGER_PROVIDER)`
+    /// let handles = Provider::by_guid(kernel_providers::OBJECT_MANAGER_PROVIDER.guid)
+    ///     .kernel_group_mask(0x8000_0040)
+    ///     .build();
+    /// ```
+    pub fn kernel_group_mask(mut self, group_mask: u32) -> Self {
+        self.kernel_group_mask = group_mask;
         self
     }
 
@@ -237,12 +296,13 @@ impl ProviderBuilder {
     /// The callback will be run on a background thread (the one that is blocked on the `process` function).
     ///
     /// # Example
-    /// ```
+    /// ```no_run
     /// # use ferrisetw::provider::Provider;
     /// # use ferrisetw::trace::UserTrace;
     /// # use ferrisetw::EventRecord;
     /// # use ferrisetw::schema_locator::SchemaLocator;
-    /// let provider = Provider::by_guid("1EDEEE53-0AFE-4609-B846-D8C0B2075B1F").add_callback(|record: &EventRecord, schema_locator: &SchemaLocator| {
+    /// # use windows::core::GUID;
+    /// let provider = Provider::by_guid(GUID::from_u128(0x1edeee530afe4609b846d8c0b2075b1f)).add_callback(|record: &EventRecord, schema_locator: &SchemaLocator| {
     ///     // Handle Event
     /// }).build();
     /// UserTrace::new().enable(provider).start().unwrap();
@@ -267,10 +327,11 @@ impl ProviderBuilder {
     /// # Example
     /// ```
     /// # use ferrisetw::provider::{EventFilter, Provider};
+    /// # use windows::core::GUID;
     /// let only_events_18_or_42 = EventFilter::ByEventIds(vec![18, 42]);
     /// let only_pid_1234 = EventFilter::ByPids(vec![1234]);
     ///
-    /// Provider::by_guid("22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716")
+    /// Provider::by_guid(GUID::from_u128(0x22fb2cd60e7b422ba0c72fad1fd0e716))
     ///     .add_filter(only_events_18_or_42)
     ///     .add_filter(only_pid_1234)
     ///     .build();
@@ -288,7 +349,8 @@ impl ProviderBuilder {
     /// # use ferrisetw::EventRecord;
     /// # use ferrisetw::schema_locator::SchemaLocator;
     /// # let process_callback = |_event: &EventRecord, _locator: &SchemaLocator| {};
-    /// Provider::by_guid("22fb2cd6-0e7b-422b-a0c7-2fad1fd0e716") // Microsoft-Windows-Kernel-Process
+    /// # use windows::core::GUID;
+    /// Provider::by_guid(GUID::from_u128(0x22fb2cd60e7b422ba0c72fad1fd0e716)) // Microsoft-Windows-Kernel-Process
     ///   .add_callback(process_callback)
     ///   .build();
     /// ```
@@ -301,8 +363,36 @@ impl ProviderBuilder {
             level: self.level,
             trace_flags: self.trace_flags,
             kernel_flags: self.kernel_flags,
+            kernel_group_mask: self.kernel_group_mask,
             filters: self.filters,
             callbacks: self.callbacks,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::panic::AssertUnwindSafe;
+
+    fn poison(callbacks: &RwLock<Vec<crate::EtwCallback>>) {
+        let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
+            let _guard = callbacks.write().unwrap();
+            panic!("poison the callbacks lock");
+        }));
+        assert!(callbacks.is_poisoned());
+    }
+
+    #[test]
+    fn debug_reports_callbacks_of_poisoned_lock() {
+        let builder = Provider::by_guid(GUID::zeroed())
+            .add_callback(|_, _| {})
+            .add_callback(|_, _| {});
+        poison(&builder.callbacks);
+        assert!(format!("{:?}", builder).contains("n_callbacks: 2"));
+
+        let provider = builder.build();
+        assert!(provider.callbacks.is_poisoned());
+        assert!(format!("{:?}", provider).contains("callbacks: 2"));
     }
 }

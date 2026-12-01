@@ -14,9 +14,10 @@ use windows::Win32::System::Diagnostics::Etw;
 
 use self::private::{PrivateRealTimeTraceTrait, PrivateTraceTrait};
 
-use crate::native::etw_types::{EventTraceProperties, SubscriptionSource};
+use crate::native::etw_types::{EventTraceProperties, SubscriptionSource, PERFINFO_GROUPMASK};
 use crate::native::evntrace::{
-    close_trace, control_trace, control_trace_by_name, enable_provider, open_trace, process_trace,
+    close_trace, control_trace, control_trace_by_name, enable_provider, open_trace,
+    open_trace_with_mode, process_trace, set_kernel_group_mask, set_kernel_stack_tracing,
     start_trace, ControlHandle, TraceHandle,
 };
 use crate::native::{version_helper, EvntraceNativeError};
@@ -32,17 +33,43 @@ pub(crate) mod callback_data;
 use callback_data::CallbackData;
 use callback_data::CallbackDataFromFile;
 use callback_data::RealTimeCallbackData;
+pub(crate) use private::TraceKind;
 
 const KERNEL_LOGGER_NAME: &str = "NT Kernel Logger";
 const SYSTEM_TRACE_CONTROL_GUID: GUID = GUID::from_u128(0x9e814aad_3204_11d2_9a82_006008a86939);
 const EVENT_TRACE_SYSTEM_LOGGER_MODE: u32 = 0x02000000;
 
+#[cfg(test)]
+thread_local! {
+    static STARTUP_FAILPOINT: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+    static STARTUP_FAILPOINT_REACHED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+fn injected_startup_error(stage: u8) -> Result<(), EvntraceNativeError> {
+    if STARTUP_FAILPOINT.with(|point| point.get() == stage || (point.get() == 3 && stage == 1)) {
+        STARTUP_FAILPOINT_REACHED.with(|reached| reached.set(true));
+        Err(EvntraceNativeError::IoError(
+            std::io::Error::from_raw_os_error(12345),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 /// Trace module errors
 #[derive(Debug)]
 pub enum TraceError {
     InvalidTraceName,
-    /// Wrapper over an internal [EvntraceNativeError](crate::native::EvntraceNativeError)
+    /// Wrapper over an internal [EvntraceNativeError]
     EtwNativeError(crate::native::EvntraceNativeError),
+    /// Startup failed and the newly created session could not be stopped.
+    StartupRollback {
+        /// The error that caused startup to fail.
+        startup: crate::native::EvntraceNativeError,
+        /// The error returned when stopping the session.
+        rollback: crate::native::EvntraceNativeError,
+    },
 }
 
 impl From<crate::native::EvntraceNativeError> for TraceError {
@@ -52,6 +79,26 @@ impl From<crate::native::EvntraceNativeError> for TraceError {
 }
 
 type TraceResult<T> = Result<T, TraceError>;
+
+/// A classic kernel event whose call stack should be captured.
+///
+/// `guid` identifies the event class; `opcode` identifies an event within that class.
+/// For sampled profiles use PerfInfo GUID `ce1dbfb4-137e-4da6-87b0-3f59aa102cbc`
+/// and opcode 46. Enable the corresponding kernel provider separately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KernelStackEvent {
+    /// Event class GUID.
+    pub guid: GUID,
+    /// Classic event type (opcode).
+    pub opcode: u8,
+}
+
+impl KernelStackEvent {
+    /// Identify a classic event by class GUID and opcode.
+    pub const fn new(guid: GUID, opcode: u8) -> Self {
+        Self { guid, opcode }
+    }
+}
 
 /// Trace Properties struct
 ///
@@ -157,7 +204,6 @@ impl RealTimeTraceTrait for UserTrace {
     }
 }
 
-// TODO: Implement enable_provider function for providers that require call to TraceSetInformation with extended PERFINFO_GROUPMASK
 impl TraceTrait for KernelTrace {
     fn trace_handle(&self) -> TraceHandle {
         self.trace_handle
@@ -262,6 +308,8 @@ pub struct TraceBuilder<T: RealTimeTraceTrait> {
     properties: TraceProperties,
     rt_callback_data: RealTimeCallbackData,
     stop_if_exist: bool,
+    stack_events: Vec<KernelStackEvent>,
+    raw_timestamps: bool,
     trace_kind: PhantomData<T>,
 }
 
@@ -277,9 +325,11 @@ impl UserTrace {
         TraceBuilder {
             name,
             etl_dump_file: None,
-            rt_callback_data: RealTimeCallbackData::new(),
+            rt_callback_data: RealTimeCallbackData::new(TraceKind::User),
             properties: TraceProperties::default(),
             stop_if_exist: true,
+            stack_events: Vec::new(),
+            raw_timestamps: false,
             trace_kind: PhantomData,
         }
     }
@@ -299,9 +349,11 @@ impl KernelTrace {
         let builder = TraceBuilder {
             name: String::new(),
             etl_dump_file: None,
-            rt_callback_data: RealTimeCallbackData::new(),
+            rt_callback_data: RealTimeCallbackData::new(TraceKind::Kernel),
             properties: TraceProperties::default(),
             stop_if_exist: true,
+            stack_events: Vec::new(),
+            raw_timestamps: false,
             trace_kind: PhantomData,
         };
         // Not all names are valid. Let's use the setter to check them for us
@@ -317,13 +369,53 @@ impl KernelTrace {
     }
 }
 
+impl TraceBuilder<KernelTrace> {
+    pub(crate) fn with_raw_timestamps(mut self) -> Self {
+        self.raw_timestamps = true;
+        self
+    }
+
+    /// Configure call-stack capture for classic kernel events.
+    ///
+    /// This replaces the builder's previous list. An empty list leaves stack tracing
+    /// disabled. At most 256 events are accepted; `start` rejects a longer list before
+    /// touching a session. The corresponding providers must also be enabled.
+    /// Kernel stack walks are delivered as separate StackWalk events. Register a
+    /// callback for GUID `def2fe46-7bd6-4b80-bd94-f57fe20d0ce3` to receive them.
+    /// Their original timestamps can be in a different clock domain from converted
+    /// event header timestamps; do not compare them without accounting for the clock.
+    /// Sampled profiling may require `SeSystemProfilePrivilege` enabled in the process token.
+    ///
+    /// # Example
+    /// ```no_run
+    /// use ferrisetw::provider::{kernel_providers, Provider};
+    /// use ferrisetw::trace::{KernelStackEvent, KernelTrace};
+    ///
+    /// let profile = Provider::kernel(&kernel_providers::PROFILE_PROVIDER).build();
+    /// let stack = Provider::by_guid(0xdef2fe46_7bd6_4b80_bd94_f57fe20d0ce3)
+    ///     .add_callback(|record, _| println!("stack event opcode: {}", record.opcode()))
+    ///     .build();
+    /// let trace = KernelTrace::new()
+    ///     .enable(profile)
+    ///     .enable(stack)
+    ///     .stack_tracing(vec![KernelStackEvent::new(kernel_providers::PROFILE_PROVIDER.guid, 46)])
+    ///     .start_and_process()
+    ///     .unwrap();
+    /// trace.stop().unwrap();
+    /// ```
+    pub fn stack_tracing(mut self, events: Vec<KernelStackEvent>) -> Self {
+        self.stack_events = events;
+        self
+    }
+}
+
 mod private {
     //! The only reason for this private module is to have a "private" trait in an otherwise publicly exported type (`TraceBuilder`)
     //!
     //! See <https://github.com/rust-lang/rust/issues/34537>
     use super::*;
 
-    #[derive(Debug, PartialEq, Eq)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub enum TraceKind {
         User,
         Kernel,
@@ -474,6 +566,18 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
         self
     }
 
+    /// Add a callback invoked for every event received by this trace.
+    ///
+    /// Callbacks run in the order added, before callbacks registered on matching
+    /// providers. For an existing session, this does not enable providers or
+    /// change the session: only events already emitted to it can be observed.
+    pub fn add_callback<F>(mut self, callback: F) -> Self
+    where
+        F: FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static,
+    {
+        self.rt_callback_data.add_callback(Box::new(callback));
+        self
+    }
     /// Enable a Provider for this trace
     ///
     /// This will invoke the provider's callback whenever an event is available
@@ -494,6 +598,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
     /// Build the `UserTrace` and start the trace session
     ///
     /// Internally, this calls the `StartTraceW`, `EnableTraceEx2` and `OpenTraceW`.
+    /// For kernel traces with providers that have a group mask, it also calls `TraceSetInformation`.
     ///
     /// To start receiving events, you'll still have to call either:
     /// * Worst option: `process()` on the returned `T`. This will block the current thread until the trace is stopped.<br/>
@@ -505,6 +610,14 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
     ///   This convenience function spawns a thread for you, call [`TraceBuilder::start`] on the trace, and returns immediately.<br/>
     ///   This option returns a `T`, so you can explicitly stop the trace, but there is no way to get the status code of the ProcessTrace API.
     pub fn start(self) -> TraceResult<(T, TraceHandle)> {
+        if self.stack_events.len() > 256 {
+            return Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "stack tracing supports at most 256 events",
+                ),
+            )));
+        }
         if self.stop_if_exist {
             stop_trace_by_name(&self.name)?;
         }
@@ -534,7 +647,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
         };
 
         let flags = self.rt_callback_data.provider_flags::<T>();
-        let (full_properties, control_handle) = start_trace::<T>(
+        let (mut full_properties, control_handle) = start_trace::<T>(
             &trace_wide_name,
             wide_etl_dump_file
                 .as_ref()
@@ -543,19 +656,78 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
             flags,
         )?;
 
-        // TODO: For kernel traces, implement enable_provider function for providers that require call to TraceSetInformation with extended PERFINFO_GROUPMASK
-
-        if T::TRACE_KIND == private::TraceKind::User {
-            for prov in self.rt_callback_data.providers() {
-                enable_provider(control_handle, prov)?;
-            }
-        }
-
+        let stack_events = self.stack_events;
+        let raw_timestamps = self.raw_timestamps;
         let callback_data = Box::new(Arc::new(CallbackData::RealTime(self.rt_callback_data)));
-        let trace_handle = open_trace(
-            SubscriptionSource::RealTimeSession(trace_wide_name),
-            &callback_data,
-        )?;
+        let startup = (|| -> Result<TraceHandle, EvntraceNativeError> {
+            if T::TRACE_KIND == private::TraceKind::User {
+                if let CallbackData::RealTime(data) = callback_data.as_ref().as_ref() {
+                    for prov in data.providers() {
+                        enable_provider(control_handle, prov)?;
+                        #[cfg(test)]
+                        injected_startup_error(1)?;
+                    }
+                }
+            }
+            if T::TRACE_KIND == private::TraceKind::Kernel {
+                if let CallbackData::RealTime(data) = callback_data.as_ref().as_ref() {
+                    if let Some(group_mask) = kernel_group_mask(data.providers()) {
+                        set_kernel_group_mask(control_handle, &group_mask)?;
+                        #[cfg(test)]
+                        injected_startup_error(1)?;
+                    }
+                    if !stack_events.is_empty() {
+                        #[cfg(test)]
+                        injected_startup_error(4)?;
+                        set_kernel_stack_tracing(control_handle, &stack_events)?;
+                    }
+                }
+            }
+
+            #[cfg(test)]
+            if STARTUP_FAILPOINT.with(|point| point.get() == 2) {
+                STARTUP_FAILPOINT_REACHED.with(|reached| reached.set(true));
+                let missing = U16CString::from_str(format!(
+                    "ferrisetw-missing-{}-{}.etl",
+                    std::process::id(),
+                    utils::rand_string()
+                ))
+                .unwrap();
+                return open_trace(SubscriptionSource::FromFile(missing), &callback_data);
+            }
+            open_trace_with_mode(
+                SubscriptionSource::RealTimeSession(trace_wide_name),
+                &callback_data,
+                raw_timestamps,
+            )
+        })();
+        let trace_handle = match startup {
+            Ok(handle) => handle,
+            Err(startup) => {
+                #[cfg(test)]
+                let stop = if STARTUP_FAILPOINT.with(|point| point.get() == 3) {
+                    Err(EvntraceNativeError::IoError(
+                        std::io::Error::from_raw_os_error(12346),
+                    ))
+                } else {
+                    control_trace(
+                        &mut full_properties,
+                        control_handle,
+                        Etw::EVENT_TRACE_CONTROL_STOP,
+                    )
+                };
+                #[cfg(not(test))]
+                let stop = control_trace(
+                    &mut full_properties,
+                    control_handle,
+                    Etw::EVENT_TRACE_CONTROL_STOP,
+                );
+                return match stop {
+                    Ok(()) => Err(TraceError::EtwNativeError(startup)),
+                    Err(rollback) => Err(TraceError::StartupRollback { startup, rollback }),
+                };
+            }
+        };
 
         Ok((
             T::build(full_properties, control_handle, trace_handle, callback_data),
@@ -574,6 +746,14 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
     ///
     /// To start receiving events, see the [`TraceBuilder::start`] function to see the options, while keeping in mind that the trace cannot be stopped.
     pub fn open_existing(self) -> TraceResult<(T, TraceHandle)> {
+        if !self.stack_events.is_empty() {
+            return Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "stack tracing requires a newly created session",
+                ),
+            )));
+        }
         // Prepare a wide version of the trace name
         let trace_wide_name = U16CString::from_str_truncate(self.name);
         let mut trace_wide_vec = trace_wide_name.into_vec();
@@ -748,9 +928,179 @@ pub fn stop_trace_by_name(trace_name: &str) -> TraceResult<()> {
     Ok(())
 }
 
+/// The full group mask to set on a kernel trace, or `None` if `EnableFlags` alone are enough
+///
+/// `TraceSetInformation(TraceSystemTraceEnableFlagsInfo)` is not supported before Windows 8,
+/// so it is only used when a provider actually needs a group mask.
+fn kernel_group_mask(providers: &[Provider]) -> Option<PERFINFO_GROUPMASK> {
+    if providers.iter().all(|p| p.kernel_group_mask() == 0) {
+        return None;
+    }
+
+    let mut group_mask =
+        PERFINFO_GROUPMASK::with_enable_flags(KernelTrace::enable_flags(providers));
+    for provider in providers {
+        group_mask.or_assign_with_groupmask(provider.kernel_group_mask());
+    }
+    Some(group_mask)
+}
+
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::provider::kernel_providers;
+
+    #[test]
+    #[ignore = "requires permission to create and query an ETW session"]
+    fn failed_start_rolls_back_session_and_allows_retry() {
+        for stage in [1, 2] {
+            let name = format!(
+                "ferrisetw-rollback-{}-{}",
+                std::process::id(),
+                utils::rand_string()
+            );
+            let first = Provider::by_guid(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716).build();
+            let second = Provider::by_guid(0xa0c1853b_5c40_4b15_8766_3cf1c58f985a).build();
+            STARTUP_FAILPOINT_REACHED.with(|reached| reached.set(false));
+            STARTUP_FAILPOINT.with(|point| point.set(stage));
+            let result = UserTrace::new()
+                .named(name.clone())
+                .stop_if_exist(false)
+                .enable(first)
+                .enable(second)
+                .start();
+            STARTUP_FAILPOINT.with(|point| point.set(0));
+            let reached = STARTUP_FAILPOINT_REACHED.with(|reached| reached.get());
+            let wide_name = U16CString::from_str(&name).unwrap();
+            let mut properties = EventTraceProperties::new::<UserTrace>(
+                &wide_name,
+                None,
+                &TraceProperties::default(),
+                Etw::EVENT_TRACE_FLAG::default(),
+            );
+            let query =
+                control_trace_by_name(&mut properties, &wide_name, Etw::EVENT_TRACE_CONTROL_QUERY);
+            if reached && query.is_ok() {
+                stop_trace_by_name(&name).expect("clean up test-owned session");
+            }
+            assert!(reached, "test did not reach the startup failure injection");
+            match result {
+                Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(error))) => {
+                    if stage == 1 {
+                        assert_eq!(error.raw_os_error(), Some(12345));
+                    } else {
+                        assert_ne!(error.raw_os_error(), Some(12345));
+                    }
+                }
+                other => panic!("unexpected startup result: {:?}", other),
+            }
+            assert!(
+                matches!(query, Err(ref error) if error.code() == ERROR_WMI_INSTANCE_NOT_FOUND.to_hresult()),
+                "startup failure left its ETW session running"
+            );
+            let (trace, _) = UserTrace::new()
+                .named(name)
+                .stop_if_exist(false)
+                .start()
+                .unwrap();
+            trace.stop().unwrap();
+        }
+    }
+
+    #[test]
+    #[ignore = "requires permission to create and query an ETW session"]
+    fn failed_rollback_reports_both_errors() {
+        let name = format!(
+            "ferrisetw-rollback-{}-{}",
+            std::process::id(),
+            utils::rand_string()
+        );
+        let provider = Provider::by_guid(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716).build();
+        STARTUP_FAILPOINT_REACHED.with(|reached| reached.set(false));
+        STARTUP_FAILPOINT.with(|point| point.set(3));
+        let result = UserTrace::new()
+            .named(name.clone())
+            .stop_if_exist(false)
+            .enable(provider)
+            .start();
+        STARTUP_FAILPOINT.with(|point| point.set(0));
+        let reached = STARTUP_FAILPOINT_REACHED.with(|reached| reached.get());
+        if reached {
+            stop_trace_by_name(&name)
+                .expect("clean up test-owned session after injected stop failure");
+        }
+        assert!(reached, "test did not reach the startup failure injection");
+        assert!(matches!(result, Err(TraceError::StartupRollback {
+            startup: EvntraceNativeError::IoError(ref startup),
+            rollback: EvntraceNativeError::IoError(ref rollback),
+        }) if startup.raw_os_error() == Some(12345) && rollback.raw_os_error() == Some(12346)));
+    }
+
+    #[test]
+    #[ignore = "requires permission to create and query a kernel ETW session"]
+    fn failed_kernel_group_mask_rolls_back_session() {
+        let name = format!(
+            "ferrisetw-kernel-rollback-{}-{}",
+            std::process::id(),
+            utils::rand_string()
+        );
+        let provider =
+            Provider::kernel_with_group_mask(&kernel_providers::OBJECT_MANAGER_PROVIDER).build();
+        STARTUP_FAILPOINT_REACHED.with(|reached| reached.set(false));
+        STARTUP_FAILPOINT.with(|point| point.set(1));
+        let result = KernelTrace::new()
+            .named(name.clone())
+            .stop_if_exist(false)
+            .enable(provider)
+            .start();
+        STARTUP_FAILPOINT.with(|point| point.set(0));
+        let reached = STARTUP_FAILPOINT_REACHED.with(|reached| reached.get());
+        let wide_name = U16CString::from_str(&name).unwrap();
+        let mut properties = EventTraceProperties::new::<KernelTrace>(
+            &wide_name,
+            None,
+            &TraceProperties::default(),
+            Etw::EVENT_TRACE_FLAG::default(),
+        );
+        let query =
+            control_trace_by_name(&mut properties, &wide_name, Etw::EVENT_TRACE_CONTROL_QUERY);
+        if query.is_ok() {
+            stop_trace_by_name(&name).expect("clean up test-owned session");
+        }
+        assert!(reached, "test did not reach the startup failure injection");
+        assert!(
+            matches!(result, Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(ref error))) if error.raw_os_error() == Some(12345)),
+            "unexpected startup result: {:?}",
+            result.map(|_| ())
+        );
+        assert!(
+            matches!(query, Err(ref error) if error.code() == ERROR_WMI_INSTANCE_NOT_FOUND.to_hresult()),
+            "startup failure left its ETW session running"
+        );
+    }
+
+    #[test]
+    fn kernel_group_mask_is_skipped_for_flags_only_providers() {
+        let providers = [
+            Provider::kernel(&kernel_providers::IMAGE_LOAD_PROVIDER).build(),
+            Provider::kernel(&kernel_providers::PROCESS_PROVIDER).build(),
+        ];
+        assert_eq!(kernel_group_mask(&providers), None);
+    }
+
+    #[test]
+    fn kernel_group_mask_combines_flags_and_groups() {
+        let image_load = Provider::kernel(&kernel_providers::IMAGE_LOAD_PROVIDER).build();
+        let image_load_flags = image_load.kernel_flags();
+        let object_manager =
+            Provider::kernel_with_group_mask(&kernel_providers::OBJECT_MANAGER_PROVIDER).build();
+        let custom = Provider::by_guid(GUID::zeroed())
+            .kernel_group_mask(0x8000_0001)
+            .build();
+
+        let group_mask = kernel_group_mask(&[image_load, object_manager, custom]).unwrap();
+        assert_eq!(group_mask.masks, [image_load_flags, 0, 0, 0, 0x41, 0, 0, 0]);
+    }
 
     #[test]
     fn test_enable_multiple_providers() {
@@ -762,3 +1112,7 @@ mod test {
         assert_eq!(trace_builder.rt_callback_data.providers().len(), 2);
     }
 }
+
+#[cfg(test)]
+#[path = "trace/stack_tracing_tests.rs"]
+mod stack_tracing_tests;

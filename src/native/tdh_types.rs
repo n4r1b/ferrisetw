@@ -69,6 +69,7 @@ pub enum PropertyInfo {
         /// TDH In type of the property
         in_type: TdhInType,
         /// TDH Out type of the property
+        #[allow(dead_code)] // Used by the optional `serde` serialization implementation.
         out_type: TdhOutType,
         /// The length of the property
         length: PropertyLength,
@@ -93,6 +94,7 @@ pub struct Property {
     /// Name of the Property
     pub name: String,
     /// Represent the [PropertyFlags]
+    #[allow(dead_code)] // Retained from TDH metadata for schema consumers.
     pub flags: PropertyFlags,
     /// Information about the property.
     pub info: PropertyInfo,
@@ -197,6 +199,9 @@ pub enum TdhInType {
     InTypeHexInt64,
     InTypeCountedString = 300,
     InTypeCountedAnsiString,
+    InTypeReversedCountedString,
+    InTypeReversedCountedAnsiString,
+    InTypeWbemSid = 310,
 }
 
 /// Represent a TDH_OUT_TYPE
@@ -229,6 +234,7 @@ pub enum TdhOutType {
     OutTypePort,
     OutTypeIpv4,
     OutTypeIpv6,
+    OutTypeXml = 28,
     OutTypeWin32Error = 30,
     OutTypeNtStatus = 31,
     OutTypeHResult = 32,
@@ -243,7 +249,7 @@ bitflags! {
     /// Represents the Property flags
     ///
     /// See: [Property Flags enum](https://docs.microsoft.com/en-us/windows/win32/api/tdh/ne-tdh-property_flags)
-    #[derive(Default)]
+    #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default)]
     pub struct PropertyFlags: u32 {
         const PROPERTY_STRUCT = 0x1;
         const PROPERTY_PARAM_LENGTH = 0x2;

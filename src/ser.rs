@@ -340,6 +340,30 @@ macro_rules! prop_ser_type {
     }};
 }
 
+// ETW packs properties without guaranteeing Rust's alignment for primitive slices.
+macro_rules! prop_ser_array {
+    ($typ:ty, $map:expr, $prop:expr, $parser:expr) => {{
+        let bytes = $parser
+            .array_bytes(&$prop.name)
+            .map_err(serde::ser::Error::custom)?;
+        let mut chunks = bytes.chunks_exact(std::mem::size_of::<$typ>());
+        let values: Vec<$typ> = chunks
+            .by_ref()
+            .map(|chunk| {
+                let mut value = [0u8; std::mem::size_of::<$typ>()];
+                value.copy_from_slice(chunk);
+                <$typ>::from_le_bytes(value)
+            })
+            .collect();
+        if !chunks.remainder().is_empty() {
+            return Err(serde::ser::Error::custom(
+                crate::parser::ParserError::LengthMismatch,
+            ));
+        }
+        $map.serialize_entry(&$prop.name, &values)
+    }};
+}
+
 impl PropHandler {
     fn ser<S>(
         &self,
@@ -368,12 +392,12 @@ impl PropHandler {
             PropHandler::IpAddr => prop_ser_type!(IpAddr, map, prop, parser),
             PropHandler::FileTime => prop_ser_type!(FileTime, map, prop, parser),
             PropHandler::SystemTime => prop_ser_type!(SystemTime, map, prop, parser),
-            PropHandler::ArrayInt16 => prop_ser_type!(&[i16], map, prop, parser),
-            PropHandler::ArrayUInt16 => prop_ser_type!(&[u16], map, prop, parser),
-            PropHandler::ArrayInt32 => prop_ser_type!(&[i32], map, prop, parser),
-            PropHandler::ArrayUInt32 => prop_ser_type!(&[u32], map, prop, parser),
-            PropHandler::ArrayInt64 => prop_ser_type!(&[i64], map, prop, parser),
-            PropHandler::ArrayUInt64 => prop_ser_type!(&[u64], map, prop, parser),
+            PropHandler::ArrayInt16 => prop_ser_array!(i16, map, prop, parser),
+            PropHandler::ArrayUInt16 => prop_ser_array!(u16, map, prop, parser),
+            PropHandler::ArrayInt32 => prop_ser_array!(i32, map, prop, parser),
+            PropHandler::ArrayUInt32 => prop_ser_array!(u32, map, prop, parser),
+            PropHandler::ArrayInt64 => prop_ser_array!(i64, map, prop, parser),
+            PropHandler::ArrayUInt64 => prop_ser_array!(u64, map, prop, parser),
             PropHandler::Null => {
                 let value: Option<usize> = None;
                 map.serialize_entry(&prop.name, &value)
@@ -387,9 +411,9 @@ impl PropHandler {
             }
             PropHandler::ArrayPointer => {
                 if record.pointer_size() == 4 {
-                    prop_ser_type!(&[u32], map, prop, parser)
+                    prop_ser_array!(u32, map, prop, parser)
                 } else {
-                    prop_ser_type!(&[u64], map, prop, parser)
+                    prop_ser_array!(u64, map, prop, parser)
                 }
             }
             PropHandler::Guid => {
@@ -408,37 +432,41 @@ impl PropSerable for PropertyInfo {
         match self {
             PropertyInfo::Value {
                 in_type, out_type, ..
-            } => {
-                match out_type {
-                    TdhOutType::OutTypeIpv4 => Some(PropSer(PropHandler::IpAddr)),
-                    TdhOutType::OutTypeIpv6 => Some(PropSer(PropHandler::IpAddr)),
-                    _ => match in_type {
-                        TdhInType::InTypeNull => Some(PropSer(PropHandler::Null)),
-                        TdhInType::InTypeUnicodeString => Some(PropSer(PropHandler::String)),
-                        TdhInType::InTypeAnsiString => Some(PropSer(PropHandler::String)),
-                        TdhInType::InTypeInt8 => Some(PropSer(PropHandler::Int8)),
-                        TdhInType::InTypeUInt8 => Some(PropSer(PropHandler::UInt8)),
-                        TdhInType::InTypeInt16 => Some(PropSer(PropHandler::Int16)),
-                        TdhInType::InTypeUInt16 => Some(PropSer(PropHandler::UInt16)),
-                        TdhInType::InTypeInt32 => Some(PropSer(PropHandler::Int32)),
-                        TdhInType::InTypeUInt32 => Some(PropSer(PropHandler::UInt32)),
-                        TdhInType::InTypeInt64 => Some(PropSer(PropHandler::Int64)),
-                        TdhInType::InTypeUInt64 => Some(PropSer(PropHandler::UInt64)),
-                        TdhInType::InTypeFloat => Some(PropSer(PropHandler::Float)),
-                        TdhInType::InTypeDouble => Some(PropSer(PropHandler::Double)),
-                        TdhInType::InTypeBoolean => Some(PropSer(PropHandler::Bool)),
-                        TdhInType::InTypeBinary => Some(PropSer(PropHandler::Binary)),
-                        TdhInType::InTypeGuid => Some(PropSer(PropHandler::Guid)),
-                        TdhInType::InTypePointer => Some(PropSer(PropHandler::Pointer)),
-                        TdhInType::InTypeFileTime => Some(PropSer(PropHandler::FileTime)),
-                        TdhInType::InTypeSystemTime => Some(PropSer(PropHandler::SystemTime)),
-                        TdhInType::InTypeSid => Some(PropSer(PropHandler::String)),
-                        TdhInType::InTypeHexInt32 => Some(PropSer(PropHandler::Int32)),
-                        TdhInType::InTypeHexInt64 => Some(PropSer(PropHandler::Int64)),
-                        TdhInType::InTypeCountedString => None, // TODO
-                    },
-                }
-            }
+            } => match out_type {
+                TdhOutType::OutTypeIpv4 => Some(PropSer(PropHandler::IpAddr)),
+                TdhOutType::OutTypeIpv6 => Some(PropSer(PropHandler::IpAddr)),
+                _ => match in_type {
+                    TdhInType::InTypeNull => Some(PropSer(PropHandler::Null)),
+                    TdhInType::InTypeUnicodeString => Some(PropSer(PropHandler::String)),
+                    TdhInType::InTypeAnsiString => Some(PropSer(PropHandler::String)),
+                    TdhInType::InTypeInt8 => Some(PropSer(PropHandler::Int8)),
+                    TdhInType::InTypeUInt8 => Some(PropSer(PropHandler::UInt8)),
+                    TdhInType::InTypeInt16 => Some(PropSer(PropHandler::Int16)),
+                    TdhInType::InTypeUInt16 => Some(PropSer(PropHandler::UInt16)),
+                    TdhInType::InTypeInt32 => Some(PropSer(PropHandler::Int32)),
+                    TdhInType::InTypeUInt32 => Some(PropSer(PropHandler::UInt32)),
+                    TdhInType::InTypeInt64 => Some(PropSer(PropHandler::Int64)),
+                    TdhInType::InTypeUInt64 => Some(PropSer(PropHandler::UInt64)),
+                    TdhInType::InTypeFloat => Some(PropSer(PropHandler::Float)),
+                    TdhInType::InTypeDouble => Some(PropSer(PropHandler::Double)),
+                    TdhInType::InTypeBoolean => Some(PropSer(PropHandler::Bool)),
+                    TdhInType::InTypeBinary => Some(PropSer(PropHandler::Binary)),
+                    TdhInType::InTypeGuid => Some(PropSer(PropHandler::Guid)),
+                    TdhInType::InTypePointer => Some(PropSer(PropHandler::Pointer)),
+                    TdhInType::InTypeFileTime => Some(PropSer(PropHandler::FileTime)),
+                    TdhInType::InTypeSystemTime => Some(PropSer(PropHandler::SystemTime)),
+                    TdhInType::InTypeSid => Some(PropSer(PropHandler::String)),
+                    TdhInType::InTypeWbemSid => Some(PropSer(PropHandler::String)),
+                    TdhInType::InTypeCountedAnsiString => Some(PropSer(PropHandler::String)),
+                    TdhInType::InTypeHexInt32 => Some(PropSer(PropHandler::Int32)),
+                    TdhInType::InTypeHexInt64 => Some(PropSer(PropHandler::Int64)),
+                    TdhInType::InTypeCountedString => Some(PropSer(PropHandler::String)),
+                    TdhInType::InTypeReversedCountedString => Some(PropSer(PropHandler::String)),
+                    TdhInType::InTypeReversedCountedAnsiString => {
+                        Some(PropSer(PropHandler::String))
+                    }
+                },
+            },
             PropertyInfo::Array { in_type, .. } => {
                 match in_type {
                     TdhInType::InTypeInt16 => Some(PropSer(PropHandler::ArrayInt16)),
@@ -460,3 +488,75 @@ impl PropSerable for Property {
         self.info.get_parser()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{PropSer, PropSerable};
+    use crate::native::tdh_types::{Property, TdhOutType};
+    use crate::parser::parser_for_test_property;
+    use crate::EventRecord;
+    use serde::ser::{SerializeMap, Serializer};
+    use std::convert::TryFrom;
+    use windows::Win32::System::Diagnostics::Etw::{
+        EVENT_PROPERTY_INFO, EVENT_PROPERTY_INFO_0, EVENT_PROPERTY_INFO_0_0, EVENT_PROPERTY_INFO_1,
+        EVENT_PROPERTY_INFO_2, EVENT_RECORD, TDH_INTYPE_REVERSEDCOUNTEDANSISTRING,
+        TDH_INTYPE_REVERSEDCOUNTEDSTRING,
+    };
+
+    fn reversed_counted_value(in_type: u16, data: &[u8]) -> serde_json::Value {
+        let length = u16::try_from(data.len()).unwrap();
+        let metadata = EVENT_PROPERTY_INFO {
+            Anonymous1: EVENT_PROPERTY_INFO_0 {
+                nonStructType: EVENT_PROPERTY_INFO_0_0 {
+                    InType: in_type,
+                    OutType: TdhOutType::OutTypeString as u16,
+                    MapNameOffset: 0,
+                },
+            },
+            Anonymous2: EVENT_PROPERTY_INFO_1 { count: 1 },
+            Anonymous3: EVENT_PROPERTY_INFO_2 { length },
+            ..Default::default()
+        };
+        let property = Property::new("Str".to_owned(), &metadata).unwrap();
+        let record = EventRecord(EVENT_RECORD {
+            UserData: data.as_ptr().cast_mut().cast(),
+            UserDataLength: length,
+            ..Default::default()
+        });
+        let parser = parser_for_test_property(&record, &property);
+        let PropSer(handler) = property.get_parser().unwrap();
+        let mut map = serde_json::value::Serializer
+            .serialize_map(Some(1))
+            .unwrap();
+        handler
+            .ser::<serde_json::value::Serializer>(&mut map, &property, &parser, &record)
+            .unwrap();
+        map.end().unwrap()
+    }
+
+    #[test]
+    fn reversed_counted_unicode_is_serialized_as_text() {
+        assert_eq!(
+            reversed_counted_value(
+                TDH_INTYPE_REVERSEDCOUNTEDSTRING.0 as u16,
+                &[0, 4, b'A', 0, b'B', 0],
+            ),
+            serde_json::json!({"Str": "AB"})
+        );
+    }
+
+    #[test]
+    fn reversed_counted_ansi_is_serialized_as_text() {
+        assert_eq!(
+            reversed_counted_value(
+                TDH_INTYPE_REVERSEDCOUNTEDANSISTRING.0 as u16,
+                &[0, 2, b'A', b'B']
+            ),
+            serde_json::json!({"Str": "AB"})
+        );
+    }
+}
+
+#[cfg(test)]
+#[path = "ser/unaligned_array_tests.rs"]
+mod unaligned_array_tests;
