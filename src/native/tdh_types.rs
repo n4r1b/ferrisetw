@@ -123,23 +123,18 @@ impl Property {
             };
 
             let count = if flags.contains(PropertyFlags::PROPERTY_PARAM_COUNT) {
-                unsafe {
-                    if property.Anonymous2.countPropertyIndex > 1 {
-                        Some(PropertyCount::Index(property.Anonymous2.countPropertyIndex))
-                    } else {
-                        None
-                    }
-                }
+                // The index is zero-based; 0 and 1 are valid property indices.
+                Some(PropertyCount::Index(unsafe {
+                    property.Anonymous2.countPropertyIndex
+                }))
             } else {
-                unsafe {
-                    if property.Anonymous2.count > 1 {
-                        Some(PropertyCount::Count(property.Anonymous2.count))
-                    } else {
-                        None
-                    }
+                let count = unsafe { property.Anonymous2.count };
+                if flags.contains(PropertyFlags::PROPERTY_PARAM_FIXED_COUNT) || count > 1 {
+                    Some(PropertyCount::Count(count))
+                } else {
+                    None
                 }
             };
-
             let out_type = FromPrimitive::from_u16(ot).unwrap_or(TdhOutType::OutTypeNull);
 
             let in_type = FromPrimitive::from_u16(it).unwrap_or(TdhInType::InTypeNull);
@@ -269,3 +264,7 @@ impl From<Etw::PROPERTY_FLAGS> for PropertyFlags {
         PropertyFlags::from_bits_truncate(flags as u32)
     }
 }
+
+#[cfg(test)]
+#[path = "array_count_tests.rs"]
+mod array_count_tests;
