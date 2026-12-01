@@ -24,6 +24,7 @@ fn serialize_unaligned(
     let property = Property {
         name: "Values".into(),
         flags: Default::default(),
+        raw_types: None,
         info: PropertyInfo::Array {
             in_type,
             out_type: TdhOutType::default(),

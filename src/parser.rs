@@ -853,6 +853,7 @@ mod tests {
         let property = Property {
             name: "Sid".to_owned(),
             flags: Default::default(),
+            raw_types: None,
             info: PropertyInfo::Value {
                 in_type,
                 out_type: TdhOutType::default(),
@@ -926,6 +927,7 @@ mod tests {
         let property = Property {
             name: "Guid".to_owned(),
             flags: Default::default(),
+            raw_types: None,
             info: PropertyInfo::Value {
                 in_type,
                 out_type: TdhOutType::OutTypeGuid,
@@ -989,6 +991,7 @@ mod tests {
         let property = Property {
             name: "Str".to_owned(),
             flags: Default::default(),
+            raw_types: None,
             info: PropertyInfo::Value {
                 in_type: TdhInType::InTypeCountedString,
                 out_type: TdhOutType::OutTypeString,
@@ -1070,6 +1073,7 @@ mod tests {
         let property = Property {
             name: "Value".to_owned(),
             flags: Default::default(),
+            raw_types: None,
             info: PropertyInfo::Value {
                 in_type: TdhInType::InTypeUInt32,
                 out_type: TdhOutType::default(),
@@ -1107,6 +1111,7 @@ mod tests {
             .map(|name| Property {
                 name: (*name).to_owned(),
                 flags: Default::default(),
+                raw_types: None,
                 info: PropertyInfo::Value {
                     in_type: TdhInType::InTypeUInt32,
                     out_type: TdhOutType::default(),

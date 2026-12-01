@@ -485,6 +485,11 @@ impl PropSerable for PropertyInfo {
 
 impl PropSerable for Property {
     fn get_parser(&self) -> Option<PropSer> {
+        if let Some((input, _)) = self.raw_types {
+            if input != 0 && <TdhInType as num_traits::FromPrimitive>::from_u16(input).is_none() {
+                return None;
+            }
+        }
         self.info.get_parser()
     }
 }
@@ -503,6 +508,60 @@ mod tests {
         TDH_INTYPE_REVERSEDCOUNTEDSTRING,
     };
 
+    #[test]
+    fn unknown_input_type_is_not_serialized_as_null() {
+        let raw = EVENT_PROPERTY_INFO {
+            Anonymous1: EVENT_PROPERTY_INFO_0 {
+                nonStructType: EVENT_PROPERTY_INFO_0_0 {
+                    InType: 0x7ffe,
+                    OutType: 0,
+                    MapNameOffset: 0,
+                },
+            },
+            Anonymous2: EVENT_PROPERTY_INFO_1 { count: 1 },
+            Anonymous3: EVENT_PROPERTY_INFO_2 { length: 4 },
+            ..Default::default()
+        };
+        let property = Property::new("Unknown".to_owned(), &raw).unwrap();
+        assert!(
+            property.get_parser().is_none(),
+            "unknown input must not be interpreted as TDH null"
+        );
+        let known_null = EVENT_PROPERTY_INFO {
+            Anonymous1: EVENT_PROPERTY_INFO_0 {
+                nonStructType: EVENT_PROPERTY_INFO_0_0 {
+                    InType: 0,
+                    OutType: 0,
+                    MapNameOffset: 0,
+                },
+            },
+            ..raw
+        };
+        assert!(
+            Property::new("Null".to_owned(), &known_null)
+                .unwrap()
+                .get_parser()
+                .is_some(),
+            "genuine null remains supported"
+        );
+        let unknown_output = EVENT_PROPERTY_INFO {
+            Anonymous1: EVENT_PROPERTY_INFO_0 {
+                nonStructType: EVENT_PROPERTY_INFO_0_0 {
+                    InType: 8,
+                    OutType: 0x7ffd,
+                    MapNameOffset: 0,
+                },
+            },
+            ..raw
+        };
+        assert!(
+            Property::new("Value".to_owned(), &unknown_output)
+                .unwrap()
+                .get_parser()
+                .is_some(),
+            "unknown output must not hide a supported input"
+        );
+    }
     fn reversed_counted_value(in_type: u16, data: &[u8]) -> serde_json::Value {
         let length = u16::try_from(data.len()).unwrap();
         let metadata = EVENT_PROPERTY_INFO {
