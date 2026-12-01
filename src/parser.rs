@@ -1154,3 +1154,7 @@ pub(crate) fn parser_for_test_property<'schema, 'record>(
 #[cfg(test)]
 #[path = "parser/afd_probe.rs"]
 mod afd_probe;
+
+#[cfg(test)]
+#[path = "parser/array_count_tests.rs"]
+mod array_count_tests;
