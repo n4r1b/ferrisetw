@@ -46,16 +46,22 @@ impl<'a> PropertyMetadata<'a> {
     pub fn name(&self) -> &'a str {
         &self.property.name
     }
-    /// Windows `TDH_IN_TYPE` value. Unknown values currently map to zero.
+    /// Original Windows `TDH_IN_TYPE` value, including unrecognized codes.
     pub fn input_type(&self) -> u16 {
+        if let Some((input, _)) = self.property.raw_types {
+            return input;
+        }
         match self.property.info {
             PropertyInfo::Value { in_type, .. } | PropertyInfo::Array { in_type, .. } => {
                 in_type as u16
             }
         }
     }
-    /// Windows `TDH_OUT_TYPE` value. Unknown values currently map to zero.
+    /// Original Windows `TDH_OUT_TYPE` value, including unrecognized codes.
     pub fn output_type(&self) -> u16 {
+        if let Some((_, output)) = self.property.raw_types {
+            return output;
+        }
         match self.property.info {
             PropertyInfo::Value { out_type, .. } | PropertyInfo::Array { out_type, .. } => {
                 out_type as u16
@@ -174,8 +180,8 @@ impl Schema {
     /// Returns an error if any property is a structure or has a custom schema,
     /// which the current parser does not support. A successful empty iterator
     /// therefore represents a schema without properties, not a hidden error.
-    /// Type codes reflect the existing parser classification and unsupported
-    /// codes are mapped to zero. Metadata does not guarantee a type is parseable.
+    /// Type codes are preserved even when the parser does not recognize them.
+    /// Metadata does not guarantee a type is parseable.
     pub fn property_metadata(
         &self,
     ) -> Result<impl ExactSizeIterator<Item = PropertyMetadata<'_>> + '_, SchemaMetadataError> {
@@ -245,6 +251,7 @@ mod metadata_tests {
             Property {
                 name: "First".into(),
                 flags: Default::default(),
+                raw_types: None,
                 info: PropertyInfo::Value {
                     in_type: TdhInType::InTypeUInt32,
                     out_type: TdhOutType::OutTypeUInt32,
@@ -254,6 +261,7 @@ mod metadata_tests {
             Property {
                 name: "Second".into(),
                 flags: Default::default(),
+                raw_types: None,
                 info: PropertyInfo::Array {
                     in_type: TdhInType::InTypeUInt16,
                     out_type: TdhOutType::OutTypeUInt16,
@@ -267,5 +275,45 @@ mod metadata_tests {
             .map(|p| (p.name(), p.input_type(), p.output_type(), p.is_array()))
             .collect();
         assert_eq!(result, [("First", 8, 8, false), ("Second", 6, 6, true)]);
+    }
+    #[test]
+    fn metadata_preserves_unrecognized_tdh_codes_including_arrays() {
+        use windows::Win32::System::Diagnostics::Etw::{
+            EVENT_PROPERTY_INFO, EVENT_PROPERTY_INFO_0, EVENT_PROPERTY_INFO_0_0,
+            EVENT_PROPERTY_INFO_1, EVENT_PROPERTY_INFO_2,
+        };
+        for count in [1, 2] {
+            for (input, output) in [
+                (0u16, 0u16),
+                (8, 8),
+                (0x7ffe, 8),
+                (8, 0x7ffd),
+                (0x7ffe, 0x7ffd),
+            ] {
+                let raw = EVENT_PROPERTY_INFO {
+                    Anonymous1: EVENT_PROPERTY_INFO_0 {
+                        nonStructType: EVENT_PROPERTY_INFO_0_0 {
+                            InType: input,
+                            OutType: output,
+                            MapNameOffset: 0,
+                        },
+                    },
+                    Anonymous2: EVENT_PROPERTY_INFO_1 { count },
+                    Anonymous3: EVENT_PROPERTY_INFO_2 { length: 4 },
+                    ..Default::default()
+                };
+                let property = Property::new("Field".into(), &raw).unwrap();
+                let properties = [property];
+                let metadata = metadata_view(Ok(&properties)).unwrap().next().unwrap();
+                assert_eq!(
+                    (
+                        metadata.input_type(),
+                        metadata.output_type(),
+                        metadata.is_array()
+                    ),
+                    (input, output, count == 2)
+                );
+            }
+        }
     }
 }

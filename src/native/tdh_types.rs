@@ -98,6 +98,8 @@ pub struct Property {
     pub flags: PropertyFlags,
     /// Information about the property.
     pub info: PropertyInfo,
+    /// Original TDH type codes, when created from native metadata.
+    pub(crate) raw_types: Option<(u16, u16)>,
 }
 
 #[doc(hidden)]
@@ -143,6 +145,7 @@ impl Property {
                 Some(c) => Ok(Property {
                     name,
                     flags,
+                    raw_types: Some((it, ot)),
                     info: PropertyInfo::Array {
                         in_type,
                         out_type,
@@ -153,6 +156,7 @@ impl Property {
                 None => Ok(Property {
                     name,
                     flags,
+                    raw_types: Some((it, ot)),
                     info: PropertyInfo::Value {
                         in_type,
                         out_type,
