@@ -1,6 +1,7 @@
 //! A module to handle Extended Data from ETW traces
 
-use std::{ffi::CStr, mem};
+use std::{convert::TryInto, mem::size_of};
+
 use windows::core::GUID;
 use windows::Win32::Security::SID;
 use windows::Win32::System::Diagnostics::Etw::{
@@ -52,20 +53,22 @@ where
         self.addresses.as_ref()
     }
 
-    unsafe fn from_raw(
-        match_id: u64,
-        first_address: *const Address,
-        item_size: usize,
-    ) -> StackTraceItem<Address> {
-        let array_size_in_bytes = item_size
-            .checked_sub(OFFSET_OF_ADDRESS_IN_ITEM)
-            .unwrap_or(0);
-        let array_size = array_size_in_bytes / core::mem::size_of::<Address>();
-        let addresses = unsafe { std::slice::from_raw_parts(first_address, array_size) }.into();
-        StackTraceItem {
+    fn from_bytes<const WIDTH: usize>(
+        data: &[u8],
+        decode: fn([u8; WIDTH]) -> Address,
+    ) -> Option<Self> {
+        let match_id = u64::from_le_bytes(data.get(..OFFSET_OF_ADDRESS_IN_ITEM)?.try_into().ok()?);
+        let chunks = data[OFFSET_OF_ADDRESS_IN_ITEM..].chunks_exact(WIDTH);
+        if !chunks.remainder().is_empty() {
+            return None;
+        }
+        let addresses = chunks
+            .map(|chunk| chunk.try_into().ok().map(decode))
+            .collect::<Option<Box<[_]>>>()?;
+        Some(Self {
             match_id,
             addresses,
-        }
+        })
     }
 }
 
@@ -114,71 +117,67 @@ impl EventHeaderExtendedDataItem {
         self.0.ExtType as u32 == EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL
     }
 
+    // The full TraceLogging metadata identifies the schema, not just its event name.
+    pub(crate) fn tracelogging_metadata(&self) -> Option<&[u8]> {
+        if !self.is_tlg() {
+            return None;
+        }
+        self.data_bytes()
+    }
+
+    fn data_bytes(&self) -> Option<&[u8]> {
+        let address: usize = self.0.DataPtr.try_into().ok()?;
+        if address == 0 || self.0.DataSize == 0 {
+            return None;
+        }
+        // ETW owns this buffer for the lifetime of the event record. DataSize bounds the slice.
+        Some(unsafe {
+            std::slice::from_raw_parts(address as *const u8, usize::from(self.0.DataSize))
+        })
+    }
+
     /// Returns this extended data as a variant of a Rust enum.
-    // TODO: revisit this function
     pub fn to_extended_data_item(&self) -> ExtendedDataItem {
-        let data_ptr = self.0.DataPtr as *const std::ffi::c_void;
-        if data_ptr.is_null() {
-            return ExtendedDataItem::Unsupported;
-        }
+        self.decode().unwrap_or(ExtendedDataItem::Unsupported)
+    }
 
-        match self.0.ExtType as u32 {
+    fn decode(&self) -> Option<ExtendedDataItem> {
+        if self.is_tlg() {
+            let metadata = self.tracelogging_metadata()?;
+            return Some(ExtendedDataItem::TraceLogging(Self::get_event_name(
+                metadata,
+            )?));
+        }
+        let data = self.data_bytes()?;
+        // SAFETY: Each fixed layout read below uses the matching Windows type.
+        // These types contain only integers and GUIDs and accept every bit pattern.
+        Some(match u32::from(self.0.ExtType) {
             EVENT_HEADER_EXT_TYPE_RELATED_ACTIVITYID => {
-                let data_ptr = data_ptr as *const EVENT_EXTENDED_ITEM_RELATED_ACTIVITYID;
-                ExtendedDataItem::RelatedActivityId(unsafe { *data_ptr }.RelatedActivityId)
+                let item: EVENT_EXTENDED_ITEM_RELATED_ACTIVITYID = unsafe { read_fixed(data)? };
+                ExtendedDataItem::RelatedActivityId(item.RelatedActivityId)
             }
-
-            EVENT_HEADER_EXT_TYPE_SID => {
-                let data_ptr = data_ptr as *const SID;
-                ExtendedDataItem::Sid(unsafe { *data_ptr })
-            }
-
+            EVENT_HEADER_EXT_TYPE_SID => ExtendedDataItem::Sid(read_sid(data)?),
             EVENT_HEADER_EXT_TYPE_TS_ID => {
-                let data_ptr = data_ptr as *const EVENT_EXTENDED_ITEM_TS_ID;
-                ExtendedDataItem::TsId(unsafe { *data_ptr }.SessionId)
+                let item: EVENT_EXTENDED_ITEM_TS_ID = unsafe { read_fixed(data)? };
+                ExtendedDataItem::TsId(item.SessionId)
             }
-
             EVENT_HEADER_EXT_TYPE_INSTANCE_INFO => {
-                let data_ptr = data_ptr as *const EVENT_EXTENDED_ITEM_INSTANCE;
-                ExtendedDataItem::InstanceInfo(unsafe { *data_ptr })
+                ExtendedDataItem::InstanceInfo(unsafe { read_fixed(data)? })
             }
-
-            EVENT_HEADER_EXT_TYPE_STACK_TRACE32 => {
-                let data_ptr = data_ptr as *const EVENT_EXTENDED_ITEM_STACK_TRACE32;
-                ExtendedDataItem::StackTrace32(unsafe {
-                    let match_id = (*data_ptr).MatchId;
-                    let first_address = &(*data_ptr).Address[0] as *const _;
-                    let item_size = self.0.DataSize as usize;
-                    StackTraceItem::from_raw(match_id, first_address, item_size)
-                })
-            }
-
-            EVENT_HEADER_EXT_TYPE_STACK_TRACE64 => {
-                let data_ptr = data_ptr as *const EVENT_EXTENDED_ITEM_STACK_TRACE64;
-                ExtendedDataItem::StackTrace64(unsafe {
-                    let match_id = (*data_ptr).MatchId;
-                    let first_address = &(*data_ptr).Address[0] as *const _;
-                    let item_size = self.0.DataSize as usize;
-                    StackTraceItem::from_raw(match_id, first_address, item_size)
-                })
-            }
-
+            EVENT_HEADER_EXT_TYPE_STACK_TRACE32 => ExtendedDataItem::StackTrace32(
+                StackTraceItem::from_bytes(data, u32::from_le_bytes)?,
+            ),
+            EVENT_HEADER_EXT_TYPE_STACK_TRACE64 => ExtendedDataItem::StackTrace64(
+                StackTraceItem::from_bytes(data, u64::from_le_bytes)?,
+            ),
             EVENT_HEADER_EXT_TYPE_PROCESS_START_KEY => {
-                let data_ptr = data_ptr as *const u64;
-                ExtendedDataItem::ProcessStartKey(unsafe { *data_ptr })
+                ExtendedDataItem::ProcessStartKey(unsafe { read_fixed(data)? })
             }
-
             EVENT_HEADER_EXT_TYPE_EVENT_KEY => {
-                let data_ptr = data_ptr as *const u64;
-                ExtendedDataItem::EventKey(unsafe { *data_ptr })
+                ExtendedDataItem::EventKey(unsafe { read_fixed(data)? })
             }
-
-            EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL => {
-                ExtendedDataItem::TraceLogging(unsafe { self.get_event_name().unwrap_or_default() })
-            }
-
-            _ => ExtendedDataItem::Unsupported,
-        }
+            _ => return None,
+        })
     }
 
     ///
@@ -216,40 +215,247 @@ impl EventHeaderExtendedDataItem {
     /// As per the MS header 'This structure may change in future revisions of this header.'  
     /// **Keep an eye on it!**
     ///
-    // TODO: Make this function more robust
-    unsafe fn get_event_name(&self) -> Option<String> {
-        const TAGS_SIZE: usize = 1;
-        debug_assert!(self.is_tlg());
-
-        let mut data_ptr = self.0.DataPtr as *const u8;
-        if data_ptr.is_null() {
+    /// The ETW extended item starts at `RemainingSize`, which includes its own two bytes.
+    fn get_event_name(metadata: &[u8]) -> Option<String> {
+        let &[low, high, ..] = metadata else {
             return None;
+        };
+        let size = usize::from(u16::from_le_bytes([low, high]));
+        let tags_and_name = metadata.get(2..size)?;
+        let last_tag = tags_and_name.iter().position(|byte| byte & 0x80 == 0)?;
+        let name_and_fields = &tags_and_name[last_tag + 1..];
+        let name_end = name_and_fields.iter().position(|&byte| byte == 0)?;
+        Some(String::from_utf8_lossy(&name_and_fields[..name_end]).into_owned())
+    }
+}
+
+// SAFETY: T must be a fixed layout type valid for every bit pattern.
+unsafe fn read_fixed<T: Copy>(data: &[u8]) -> Option<T> {
+    let bytes = data.get(..size_of::<T>())?;
+    Some(unsafe { bytes.as_ptr().cast::<T>().read_unaligned() })
+}
+
+fn read_sid(data: &[u8]) -> Option<SID> {
+    let header = data.get(..8)?;
+    let count = header[1];
+    let sub_authorities = data.get(8..8 + usize::from(count) * size_of::<u32>())?;
+    // Preserve the public SID representation, which stores at most the first subauthority.
+    let first = if count == 0 {
+        0
+    } else {
+        u32::from_le_bytes(sub_authorities.get(..4)?.try_into().ok()?)
+    };
+    Some(SID {
+        Revision: header[0],
+        SubAuthorityCount: count,
+        IdentifierAuthority: windows::Win32::Security::SID_IDENTIFIER_AUTHORITY {
+            Value: header[2..].try_into().ok()?,
+        },
+        SubAuthority: [first],
+    })
+}
+
+#[cfg(test)]
+mod extended_data_bounds_regressions {
+    use super::*;
+
+    #[repr(align(8))]
+    struct AlignedBytes([u8; 32]);
+
+    fn decode(kind: u32, bytes: &[u8], size: usize) -> ExtendedDataItem {
+        assert!(size <= bytes.len());
+        EventHeaderExtendedDataItem(EVENT_HEADER_EXTENDED_DATA_ITEM {
+            ExtType: kind as u16,
+            DataPtr: bytes.as_ptr() as u64,
+            DataSize: size as u16,
+            ..Default::default()
+        })
+        .to_extended_data_item()
+    }
+
+    #[test]
+    fn fixed_size_items_reject_truncated_values() {
+        let bytes = AlignedBytes([0; 32]);
+        for (kind, size) in [
+            (EVENT_HEADER_EXT_TYPE_RELATED_ACTIVITYID, 16),
+            (EVENT_HEADER_EXT_TYPE_TS_ID, 4),
+            (EVENT_HEADER_EXT_TYPE_INSTANCE_INFO, 24),
+            (EVENT_HEADER_EXT_TYPE_PROCESS_START_KEY, 8),
+            (EVENT_HEADER_EXT_TYPE_EVENT_KEY, 8),
+        ] {
+            assert!(
+                matches!(
+                    decode(kind, &bytes.0, size - 1),
+                    ExtendedDataItem::Unsupported
+                ),
+                "type {}",
+                kind
+            );
+            assert!(
+                !matches!(decode(kind, &bytes.0, size), ExtendedDataItem::Unsupported),
+                "type {}",
+                kind
+            );
         }
+    }
 
-        let size = data_ptr.read_unaligned() as u16;
-        data_ptr = data_ptr.add(mem::size_of::<u16>());
+    #[test]
+    fn sid_requires_its_header_and_all_declared_subauthorities() {
+        let mut bytes = AlignedBytes([0; 32]);
+        bytes.0[..2].copy_from_slice(&[1, 2]);
+        bytes.0[8..12].copy_from_slice(&42_u32.to_le_bytes());
+        for size in [7, 11, 12, 15] {
+            assert!(matches!(
+                decode(EVENT_HEADER_EXT_TYPE_SID, &bytes.0, size),
+                ExtendedDataItem::Unsupported
+            ));
+        }
+        assert!(
+            matches!(decode(EVENT_HEADER_EXT_TYPE_SID, &bytes.0, 16), ExtendedDataItem::Sid(sid) if sid.SubAuthorityCount == 2 && sid.SubAuthority[0] == 42)
+        );
+        bytes.0[1] = 0;
+        assert!(
+            matches!(decode(EVENT_HEADER_EXT_TYPE_SID, &bytes.0, 8), ExtendedDataItem::Sid(sid) if sid.SubAuthorityCount == 0)
+        );
+    }
 
-        let mut n = 0;
-        while n < size {
-            // Read until you hit a byte with high bit unset.
-            let tag = data_ptr.read_unaligned();
-            data_ptr = data_ptr.add(TAGS_SIZE);
+    #[test]
+    fn stack32_rejects_truncated_headers_and_addresses() {
+        let mut bytes = AlignedBytes([0; 32]);
+        bytes.0[..8].copy_from_slice(&7_u64.to_le_bytes());
+        bytes.0[8..12].copy_from_slice(&0x1234_u32.to_le_bytes());
+        for size in [7, 11] {
+            assert!(matches!(
+                decode(EVENT_HEADER_EXT_TYPE_STACK_TRACE32, &bytes.0, size),
+                ExtendedDataItem::Unsupported
+            ));
+        }
+        assert!(
+            matches!(decode(EVENT_HEADER_EXT_TYPE_STACK_TRACE32, &bytes.0, 8), ExtendedDataItem::StackTrace32(stack) if stack.match_id() == 7 && stack.addresses().is_empty())
+        );
+        assert!(
+            matches!(decode(EVENT_HEADER_EXT_TYPE_STACK_TRACE32, &bytes.0, 12), ExtendedDataItem::StackTrace32(stack) if stack.match_id() == 7 && stack.addresses() == [0x1234])
+        );
+    }
 
-            if tag & 0b1000_0000 == 0 {
-                break;
+    #[test]
+    fn stack64_rejects_truncated_headers_and_addresses() {
+        let mut bytes = AlignedBytes([0; 32]);
+        bytes.0[..8].copy_from_slice(&9_u64.to_le_bytes());
+        bytes.0[8..16].copy_from_slice(&0x1_0000_1234_u64.to_le_bytes());
+        for size in [7, 15] {
+            assert!(matches!(
+                decode(EVENT_HEADER_EXT_TYPE_STACK_TRACE64, &bytes.0, size),
+                ExtendedDataItem::Unsupported
+            ));
+        }
+        assert!(
+            matches!(decode(EVENT_HEADER_EXT_TYPE_STACK_TRACE64, &bytes.0, 8), ExtendedDataItem::StackTrace64(stack) if stack.match_id() == 9 && stack.addresses().is_empty())
+        );
+        assert!(
+            matches!(decode(EVENT_HEADER_EXT_TYPE_STACK_TRACE64, &bytes.0, 16), ExtendedDataItem::StackTrace64(stack) if stack.match_id() == 9 && stack.addresses() == [0x1_0000_1234])
+        );
+    }
+}
+
+#[cfg(test)]
+mod tracelogging_metadata_tests {
+    use super::*;
+
+    fn event_name_with_visible_size(bytes: &[u8], visible_size: u16) -> ExtendedDataItem {
+        let mut item = EVENT_HEADER_EXTENDED_DATA_ITEM::default();
+        item.ExtType = EVENT_HEADER_EXT_TYPE_EVENT_SCHEMA_TL as u16;
+        item.DataPtr = bytes.as_ptr() as u64;
+        item.DataSize = visible_size;
+        EventHeaderExtendedDataItem(item).to_extended_data_item()
+    }
+
+    #[test]
+    fn short_tracelogging_metadata_does_not_read_past_data_size() {
+        // The extra allocation keeps the old parser's erroneous read inside this test's buffer.
+        let bytes = [4, 0, 0, b'X', 0];
+        for visible_size in [0, 1, 2] {
+            assert!(matches!(
+                event_name_with_visible_size(&bytes, visible_size),
+                ExtendedDataItem::Unsupported
+            ));
+        }
+    }
+
+    #[test]
+    fn unterminated_tags_and_name_do_not_read_past_data_size() {
+        let bytes = [3, 0, 0x80, 0, b'X', 0];
+        assert!(matches!(
+            event_name_with_visible_size(&bytes, 3),
+            ExtendedDataItem::Unsupported
+        ));
+
+        let bytes = [4, 0, 0, b'X', 0];
+        assert!(matches!(
+            event_name_with_visible_size(&bytes, 4),
+            ExtendedDataItem::Unsupported
+        ));
+    }
+}
+
+#[cfg(test)]
+mod extended_data_size_tests {
+    use super::*;
+    fn decode(kind: u32, bytes: &[u8]) -> ExtendedDataItem {
+        let mut item = EVENT_HEADER_EXTENDED_DATA_ITEM::default();
+        item.ExtType = kind as u16;
+        item.DataPtr = bytes.as_ptr() as u64;
+        item.DataSize = bytes.len() as u16;
+        EventHeaderExtendedDataItem(item).to_extended_data_item()
+    }
+
+    #[test]
+    fn truncated_stack_items_reject_short_headers_and_partial_addresses() {
+        let bytes = [0; 32];
+        for (kind, width) in [
+            (EVENT_HEADER_EXT_TYPE_STACK_TRACE32, 4),
+            (EVENT_HEADER_EXT_TYPE_STACK_TRACE64, 8),
+        ] {
+            for size in (0..8).chain(9..8 + width).chain(9 + width..8 + 2 * width) {
+                assert!(
+                    matches!(decode(kind, &bytes[..size]), ExtendedDataItem::Unsupported),
+                    "ETW item type {}, size {}",
+                    kind,
+                    size
+                );
             }
-
-            n += 1;
         }
+    }
 
-        // If debug let's assert here since this is a case we want to investigate
-        debug_assert!(n != size);
-        if n == size {
-            return None;
+    #[test]
+    fn stack_items_decode_header_only_and_unaligned_addresses() {
+        #[repr(align(8))]
+        struct AlignedBytes([u8; 32]);
+
+        let mut storage = AlignedBytes([0; 32]);
+        let bytes = &mut storage.0[1..];
+        bytes[..8].copy_from_slice(&7u64.to_le_bytes());
+        bytes[8..16].copy_from_slice(&0xfedc_ba98_7654_3210u64.to_le_bytes());
+        match decode(EVENT_HEADER_EXT_TYPE_STACK_TRACE32, &bytes[..8]) {
+            ExtendedDataItem::StackTrace32(stack) => {
+                assert_eq!(stack.match_id(), 7);
+                assert!(stack.addresses().is_empty());
+            }
+            other => panic!("expected an empty 32-bit stack, got {:?}", other),
         }
-
-        Some(String::from(
-            CStr::from_ptr(data_ptr as *const _).to_string_lossy(),
-        ))
+        match decode(EVENT_HEADER_EXT_TYPE_STACK_TRACE32, &bytes[..16]) {
+            ExtendedDataItem::StackTrace32(stack) => {
+                assert_eq!(stack.match_id(), 7);
+                assert_eq!(stack.addresses(), &[0x7654_3210, 0xfedc_ba98]);
+            }
+            other => panic!("expected a 32-bit stack, got {:?}", other),
+        }
+        match decode(EVENT_HEADER_EXT_TYPE_STACK_TRACE64, &bytes[..16]) {
+            ExtendedDataItem::StackTrace64(stack) => {
+                assert_eq!(stack.match_id(), 7);
+                assert_eq!(stack.addresses(), &[0xfedc_ba98_7654_3210]);
+            }
+            other => panic!("expected a 64-bit stack, got {:?}", other),
+        }
     }
 }
