@@ -26,6 +26,7 @@ fn stack_configuration_failure_rolls_back_owned_session() {
         &wide_name,
         None,
         &TraceProperties::default(),
+        ClockType::default(),
         Etw::EVENT_TRACE_FLAG::default(),
     );
     let query = control_trace_by_name(&mut properties, &wide_name, Etw::EVENT_TRACE_CONTROL_QUERY);
