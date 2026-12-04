@@ -330,6 +330,13 @@ impl<'schema, 'record> Parser<'schema, 'record> {
     ///
     /// You must explicitly define `T`, the type you want to parse the property into.<br/>
     /// In case this type is not compatible with the ETW type, [`ParserError::InvalidType`] is returned.
+    ///
+    /// Numeric values and arrays must use the corresponding TDH input type. Hexadecimal integer
+    /// input types support both signed and unsigned integers of the same width. Pointer input types
+    /// support an unsigned integer matching the pointer size recorded in the event header. The
+    /// output type describes presentation and does not change the underlying numeric representation.
+    /// [`Pointer`] also accepts hexadecimal pointer representations, provided the event and host
+    /// pointer widths can represent the value.
     pub fn try_parse<T>(&self, name: &str) -> ParserResult<T>
     where
         Parser<'schema, 'record>: private::TryParse<T>,
@@ -359,15 +366,38 @@ mod private {
     }
 }
 
+// Pointer and hexadecimal representations are also used by the serializer.
+fn primitive_type_matches(
+    in_type: TdhInType,
+    expected: TdhInType,
+    size: usize,
+    record: &EventRecord,
+) -> bool {
+    in_type == expected
+        || (in_type == TdhInType::InTypePointer
+            && (expected == TdhInType::InTypeUInt32 || expected == TdhInType::InTypeUInt64)
+            && size == record.pointer_size())
+        || (in_type == TdhInType::InTypeHexInt32
+            && (expected == TdhInType::InTypeInt32 || expected == TdhInType::InTypeUInt32))
+        || (in_type == TdhInType::InTypeHexInt64
+            && (expected == TdhInType::InTypeInt64 || expected == TdhInType::InTypeUInt64))
+}
 macro_rules! impl_try_parse_primitive {
-    ($T:ident) => {
+    ($T:ident, $expected:ident) => {
         impl private::TryParse<$T> for Parser<'_, '_> {
             fn try_parse_impl(&self, name: &str) -> ParserResult<$T> {
                 let prop_slice = self.find_property(name)?;
 
                 match prop_slice.property.info {
-                    PropertyInfo::Value { .. } => {
-                        // TODO: Check In and Out type and do a better type checking
+                    PropertyInfo::Value { in_type, .. } => {
+                        if !primitive_type_matches(
+                            in_type,
+                            TdhInType::$expected,
+                            std::mem::size_of::<$T>(),
+                            self.record,
+                        ) {
+                            return Err(ParserError::InvalidType);
+                        }
                         if std::mem::size_of::<$T>() != prop_slice.buffer.len() {
                             return Err(ParserError::LengthMismatch);
                         }
@@ -381,14 +411,21 @@ macro_rules! impl_try_parse_primitive {
 }
 
 macro_rules! impl_try_parse_primitive_array {
-    ($T:ident) => {
+    ($T:ident, $expected:ident) => {
         impl<'schema, 'record> private::TryParse<&'record [$T]> for Parser<'schema, 'record> {
             fn try_parse_impl(&self, name: &str) -> ParserResult<&'record [$T]> {
                 let prop_slice = self.find_property(name)?;
 
                 match prop_slice.property.info {
-                    PropertyInfo::Array { .. } => {
-                        // TODO: Check In and Out type and do a better type checking
+                    PropertyInfo::Array { in_type, .. } => {
+                        if !primitive_type_matches(
+                            in_type,
+                            TdhInType::$expected,
+                            std::mem::size_of::<$T>(),
+                            self.record,
+                        ) {
+                            return Err(ParserError::InvalidType);
+                        }
 
                         // This property type has not been tested yet as I don't have a
                         // provider that uses it. It's possible that the buffer is not
@@ -429,23 +466,23 @@ macro_rules! impl_try_parse_primitive_array {
     };
 }
 
-impl_try_parse_primitive!(u8);
-impl_try_parse_primitive!(i8);
-impl_try_parse_primitive!(u16);
-impl_try_parse_primitive!(i16);
-impl_try_parse_primitive!(u32);
-impl_try_parse_primitive!(i32);
-impl_try_parse_primitive!(u64);
-impl_try_parse_primitive!(i64);
-impl_try_parse_primitive!(f32);
-impl_try_parse_primitive!(f64);
+impl_try_parse_primitive!(u8, InTypeUInt8);
+impl_try_parse_primitive!(i8, InTypeInt8);
+impl_try_parse_primitive!(u16, InTypeUInt16);
+impl_try_parse_primitive!(i16, InTypeInt16);
+impl_try_parse_primitive!(u32, InTypeUInt32);
+impl_try_parse_primitive!(i32, InTypeInt32);
+impl_try_parse_primitive!(u64, InTypeUInt64);
+impl_try_parse_primitive!(i64, InTypeInt64);
+impl_try_parse_primitive!(f32, InTypeFloat);
+impl_try_parse_primitive!(f64, InTypeDouble);
 
-impl_try_parse_primitive_array!(u16);
-impl_try_parse_primitive_array!(i16);
-impl_try_parse_primitive_array!(u32);
-impl_try_parse_primitive_array!(i32);
-impl_try_parse_primitive_array!(u64);
-impl_try_parse_primitive_array!(i64);
+impl_try_parse_primitive_array!(u16, InTypeUInt16);
+impl_try_parse_primitive_array!(i16, InTypeInt16);
+impl_try_parse_primitive_array!(u32, InTypeUInt32);
+impl_try_parse_primitive_array!(i32, InTypeInt32);
+impl_try_parse_primitive_array!(u64, InTypeUInt64);
+impl_try_parse_primitive_array!(i64, InTypeInt64);
 
 /// The `String` impl of the `TryParse` trait should be used to retrieve the following [TdhInTypes]:
 ///
@@ -818,14 +855,31 @@ impl private::TryParse<Pointer> for Parser<'_, '_> {
     fn try_parse_impl(&self, name: &str) -> ParserResult<Pointer> {
         let prop_slice = self.find_property(name)?;
 
-        let mut res = Pointer::default();
-        if prop_slice.buffer.len() == std::mem::size_of::<u32>() {
-            res.0 = private::TryParse::<u32>::try_parse_impl(self, name)? as usize;
-        } else {
-            res.0 = private::TryParse::<u64>::try_parse_impl(self, name)? as usize;
+        let in_type = match prop_slice.property.info {
+            PropertyInfo::Value { in_type, .. } => in_type,
+            _ => return Err(ParserError::InvalidType),
+        };
+        let pointer_size = self.record.pointer_size();
+        let compatible = match in_type {
+            TdhInType::InTypePointer => true,
+            TdhInType::InTypeHexInt32 => pointer_size == 4,
+            TdhInType::InTypeHexInt64 => pointer_size == 8,
+            _ => false,
+        };
+        if !compatible {
+            return Err(ParserError::InvalidType);
         }
-
-        Ok(res)
+        if prop_slice.buffer.len() != pointer_size {
+            return Err(ParserError::LengthMismatch);
+        }
+        let value = match pointer_size {
+            4 => u64::from(u32::from_ne_bytes(prop_slice.buffer.try_into()?)),
+            8 => u64::from_ne_bytes(prop_slice.buffer.try_into()?),
+            _ => return Err(ParserError::LengthMismatch),
+        };
+        let value = <usize as std::convert::TryFrom<u64>>::try_from(value)
+            .map_err(|_| ParserError::PropertyError("pointer value exceeds host width".into()))?;
+        Ok(Pointer(value))
     }
 }
 
@@ -1163,3 +1217,7 @@ mod afd_probe;
 #[cfg(test)]
 #[path = "parser/array_count_tests.rs"]
 mod array_count_tests;
+
+#[cfg(test)]
+#[path = "parser/type_mismatch_tests.rs"]
+mod type_mismatch_tests;
