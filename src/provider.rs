@@ -4,6 +4,7 @@
 use crate::native::etw_types::event_record::EventRecord;
 use crate::native::pla;
 use crate::schema_locator::SchemaLocator;
+use crate::trace::callback_data::{invoke_callbacks, CallbackSlot, PanicPayload};
 
 use std::sync::{Arc, PoisonError, RwLock};
 use windows::core::GUID;
@@ -49,7 +50,7 @@ pub struct Provider {
     /// Provider filters
     filters: Vec<EventFilter>,
     /// Callbacks that will receive events from this Provider
-    callbacks: Arc<RwLock<Vec<crate::EtwCallback>>>,
+    callbacks: Arc<RwLock<Vec<CallbackSlot>>>,
 }
 
 /// A Builder for a `Provider`
@@ -64,7 +65,7 @@ pub struct ProviderBuilder {
     kernel_flags: u32,
     kernel_group_mask: u32,
     filters: Vec<EventFilter>,
-    callbacks: Arc<RwLock<Vec<crate::EtwCallback>>>,
+    callbacks: Arc<RwLock<Vec<CallbackSlot>>>,
 }
 
 impl std::fmt::Debug for ProviderBuilder {
@@ -173,10 +174,16 @@ impl Provider {
         &self.filters
     }
 
-    pub(crate) fn on_event(&self, record: &EventRecord, locator: &SchemaLocator) {
-        if let Ok(mut callbacks) = self.callbacks.write() {
-            callbacks.iter_mut().for_each(|cb| cb(record, locator))
-        };
+    pub(crate) fn on_event(
+        &self,
+        record: &EventRecord,
+        locator: &SchemaLocator,
+        isolate_panics: bool,
+    ) -> Vec<(usize, PanicPayload)> {
+        self.callbacks.write().map_or_else(
+            |_| Vec::new(),
+            |mut callbacks| invoke_callbacks(&mut callbacks, record, locator, isolate_panics),
+        )
     }
 }
 
@@ -314,7 +321,7 @@ impl ProviderBuilder {
         T: FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static,
     {
         if let Ok(mut callbacks) = self.callbacks.write() {
-            callbacks.push(Box::new(callback));
+            callbacks.push(CallbackSlot::new(Box::new(callback)));
         }
         self
     }
@@ -375,7 +382,7 @@ mod tests {
     use super::*;
     use std::panic::AssertUnwindSafe;
 
-    fn poison(callbacks: &RwLock<Vec<crate::EtwCallback>>) {
+    fn poison(callbacks: &RwLock<Vec<CallbackSlot>>) {
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {
             let _guard = callbacks.write().unwrap();
             panic!("poison the callbacks lock");

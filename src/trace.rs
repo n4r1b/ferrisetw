@@ -80,6 +80,38 @@ impl From<crate::native::EvntraceNativeError> for TraceError {
 
 type TraceResult<T> = Result<T, TraceError>;
 
+/// Identifies a callback registration within a real-time trace.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CallbackSource {
+    /// A callback added directly to the trace.
+    Trace {
+        /// Zero-based index among the trace's callbacks.
+        callback_index: usize,
+    },
+    /// A callback added to a registered provider.
+    Provider {
+        /// Zero-based index among the trace's provider registrations.
+        provider_index: usize,
+        /// GUID of the registered provider, which may differ from the event header GUID.
+        provider_guid: GUID,
+        /// Zero-based index among this registration's callbacks.
+        callback_index: usize,
+    },
+}
+
+/// An unwinding panic that caused a real-time callback to be disabled.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CallbackFailure {
+    /// The callback registration that was disabled.
+    pub source: CallbackSource,
+    /// Provider GUID from the event header.
+    pub event_provider_guid: GUID,
+    /// Event ID from the event header.
+    pub event_id: u16,
+}
+
 /// A classic kernel event whose call stack should be captured.
 ///
 /// `guid` identifies the event class; `opcode` identifies an event within that class.
@@ -334,6 +366,13 @@ impl UserTrace {
         }
     }
 
+    /// Drain the recorded failures from callbacks disabled by panic isolation.
+    ///
+    /// Each disabled callback is reported once. Draining does not re-enable it.
+    pub fn take_callback_failures(&self) -> Vec<CallbackFailure> {
+        self.callback_data.take_callback_failures()
+    }
+
     /// Stops the trace
     ///
     /// This consumes the trace, that can no longer be used afterwards.
@@ -358,6 +397,13 @@ impl KernelTrace {
         };
         // Not all names are valid. Let's use the setter to check them for us
         builder.named(format!("n4r1b-trace-{}", utils::rand_string()))
+    }
+
+    /// Drain the recorded failures from callbacks disabled by panic isolation.
+    ///
+    /// Each disabled callback is reported once. Draining does not re-enable it.
+    pub fn take_callback_failures(&self) -> Vec<CallbackFailure> {
+        self.callback_data.take_callback_failures()
     }
 
     /// Stops the trace
@@ -528,6 +574,18 @@ impl private::PrivateTraceTrait for FileTrace {
 }
 
 impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
+    /// Disable a user callback after its first unwinding panic and continue with the other callbacks.
+    ///
+    /// Disabled callbacks do not receive subsequent events. Drain failures through
+    /// [`UserTrace::take_callback_failures`] or [`KernelTrace::take_callback_failures`].
+    /// This does not undo changes a callback made to shared application state before it panicked.
+    /// The usual Rust panic hook still runs. This option cannot recover when compiled with
+    /// `panic = "abort"` and does not change how internal library panics are handled.
+    pub fn isolate_callback_panics(mut self) -> Self {
+        self.rt_callback_data.isolate_callback_panics = true;
+        self
+    }
+
     /// Define the trace name
     ///
     /// For kernel traces on Windows Versions older than Win8, this method won't change the trace name. In those versions the trace name will be set to "NT Kernel Logger".
