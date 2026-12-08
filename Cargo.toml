@@ -20,7 +20,6 @@ serde = [ "dep:serde", "time?/serde", "time?/serde-human-readable" ]
 windows = { version = "0.61", features = [
     "Win32_Foundation",
     "Win32_Globalization",
-    "Win32_Security_Authorization",
     "Win32_System_Com",
     "Win32_System_Ole",
     "Win32_Security",
@@ -53,3 +52,5 @@ env_logger = "0.11" # used in examples
 serde_json = "1.0"
 flexbuffers = "25.12"
 tracelogging = "1.2"
+# ConvertSidToStringSidA is the reference for the SID formatting tests
+windows = { version = "0.61", features = ["Win32_Security_Authorization"] }

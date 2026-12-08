@@ -686,17 +686,13 @@ fn parse_reversed_counted_ansi(data: &[u8], out_type: TdhOutType) -> ParserResul
 }
 
 fn parse_sid(data: &[u8]) -> ParserResult<String> {
-    let header = data.get(..8).ok_or(ParserError::LengthMismatch)?;
-    let length = 8 + usize::from(header[1]) * 4;
+    let header = data
+        .get(..sddl::SID_HEADER_SIZE)
+        .ok_or(ParserError::LengthMismatch)?;
+    let length = sddl::SID_HEADER_SIZE + usize::from(header[1]) * 4;
+    // A property may be longer than the SID it holds; never read past the property.
     let sid = data.get(..length).ok_or(ParserError::LengthMismatch)?;
-    // The event buffer can be unaligned; SID sub-authorities require u32 alignment.
-    let mut aligned = vec![0u32; (length + 3) / 4];
-    for (index, chunk) in sid.chunks(4).enumerate() {
-        let mut bytes = [0u8; 4];
-        bytes[..chunk.len()].copy_from_slice(chunk);
-        aligned[index] = u32::from_ne_bytes(bytes);
-    }
-    Ok(sddl::convert_sid_to_string(aligned.as_ptr() as *const _)?)
+    Ok(sddl::sid_to_string(sid)?)
 }
 
 impl private::TryParse<GUID> for Parser<'_, '_> {
@@ -971,6 +967,30 @@ mod tests {
             parse_sid_property(&sid, TdhInType::InTypeSid, 0).unwrap(),
             "S-1-5-32-544"
         );
+    }
+
+    #[test]
+    fn sid_ignores_bytes_after_the_sid() {
+        let mut data = vec![1, 2, 0, 0, 0, 0, 0, 5, 32, 0, 0, 0, 32, 2, 0, 0];
+        data.extend_from_slice(&[0xFF; 7]);
+        assert_eq!(
+            parse_sid_property(&data, TdhInType::InTypeSid, 0).unwrap(),
+            "S-1-5-32-544"
+        );
+    }
+
+    #[test]
+    fn sid_rejects_invalid_revision() {
+        let sid = [2, 1, 0, 0, 0, 0, 0, 16, 0, 0x30, 0, 0];
+        match parse_sid_property(&sid, TdhInType::InTypeSid, 0) {
+            Err(ParserError::SddlNativeError(crate::native::SddlNativeError::IoError(e))) => {
+                assert_eq!(
+                    e.raw_os_error(),
+                    Some(windows::Win32::Foundation::ERROR_INVALID_SID.0 as i32)
+                )
+            }
+            other => panic!("expected ERROR_INVALID_SID, got {:?}", other),
+        }
     }
 
     fn with_guid_parser(data: &[u8], in_type: TdhInType, check: impl FnOnce(&Parser<'_, '_>)) {
