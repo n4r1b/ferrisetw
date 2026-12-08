@@ -5,22 +5,27 @@
 use crate::native::etw_types::event_record::EventRecord;
 use crate::native::sddl;
 use crate::native::tdh;
-use crate::native::tdh_types::{
-    Property, PropertyCount, PropertyInfo, PropertyLength, TdhInType, TdhOutType,
-};
+use crate::native::tdh_types::{Property, PropertyInfo, PropertyLength, TdhInType, TdhOutType};
 use crate::native::time::{FileTime, SystemTime};
 use crate::property::PropertySlice;
 use crate::schema::Schema;
-use std::collections::HashMap;
 use std::convert::TryInto;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::{Mutex, PoisonError};
 use windows::core::GUID;
 use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 
+#[path = "parser/layout.rs"]
+pub(crate) mod layout;
+use layout::EventLayout;
+
 #[cfg(test)]
 #[path = "parser/reversed_counted_tests.rs"]
 mod reversed_counted_tests;
+
+#[cfg(test)]
+#[path = "parser/layout_tests.rs"]
+mod layout_tests;
 
 /// Parser module errors
 #[derive(Debug)]
@@ -86,15 +91,52 @@ impl std::fmt::Display for ParserError {
 
 type ParserResult<T> = Result<T, ParserError>;
 
-#[derive(Default)]
-/// Cache of the properties we've extracted already
+/// How many walked offsets a [`ParseState`] holds before it has to allocate.
+const INLINE_ENDS: usize = 16;
+
+/// Per-event parsing state: the offsets this event has walked so far.
 ///
-/// This is useful because computing their offset can be costly
-struct CachedSlices<'schema, 'record> {
-    /// Keyed by borrowed property names from the schema; avoids a heap allocation per insertion.
-    slices: HashMap<&'schema str, PropertySlice<'schema, 'record>>,
-    /// The user buffer index we've cached up to
-    last_cached_offset: usize,
+/// Properties before the layout's first payload-dependent property are located directly from
+/// the layout. The rest are located by walking the payload forward on demand, from the last
+/// property whose end is known. The walk is lazy: we only walk forward to the requested index,
+/// avoiding overhead when only a subset of properties is needed.
+#[derive(Default)]
+struct ParseState {
+    /// How many payload-dependent properties have a known end offset.
+    resolved: usize,
+    /// End offsets of the first [`INLINE_ENDS`] payload-dependent properties, in order. Each
+    /// is also the start of the next one. Held inline for the common case so that constructing
+    /// and using a parser does not allocate. `u16` is enough: the payload length is a `u16`.
+    inline_ends: [u16; INLINE_ENDS],
+    /// End offsets of any further payload-dependent properties, continuing `inline_ends`.
+    spill_ends: Vec<u16>,
+}
+
+impl ParseState {
+    fn end(&self, slot: usize) -> usize {
+        usize::from(match slot.checked_sub(INLINE_ENDS) {
+            None => self.inline_ends[slot],
+            Some(spill) => self.spill_ends[spill],
+        })
+    }
+
+    /// Start offset of the `slot`-th payload-dependent property, whose first one starts at `base`.
+    fn start(&self, slot: usize, base: usize) -> usize {
+        match slot.checked_sub(1) {
+            None => base,
+            Some(previous) => self.end(previous),
+        }
+    }
+
+    fn push_end(&mut self, end: u16) {
+        if self.resolved < INLINE_ENDS {
+            self.inline_ends[self.resolved] = end;
+        } else {
+            self.spill_ends.push(end);
+        }
+        // Only counted once stored, so a panic above leaves the state consistent.
+        self.resolved += 1;
+    }
 }
 
 /// Represents a Parser
@@ -126,7 +168,9 @@ struct CachedSlices<'schema, 'record> {
 pub struct Parser<'schema, 'record> {
     properties: &'schema [Property],
     record: &'record EventRecord,
-    cache: Mutex<CachedSlices<'schema, 'record>>,
+    /// Layout cached by the schema.
+    layout: &'schema EventLayout,
+    cache: Mutex<ParseState>,
 }
 
 impl<'schema, 'record> Parser<'schema, 'record> {
@@ -149,173 +193,134 @@ impl<'schema, 'record> Parser<'schema, 'record> {
         Parser {
             record: event_record,
             properties: schema.properties(),
-            cache: Mutex::new(CachedSlices::default()),
+            layout: schema.layout(),
+            cache: Mutex::new(ParseState::default()),
         }
     }
 
-    #[allow(clippy::len_zero)]
+    /// A parser for `properties` without a [`Schema`], for tests.
+    #[cfg(test)]
+    pub(crate) fn from_properties(
+        event_record: &'record EventRecord,
+        properties: &'schema [Property],
+    ) -> Self {
+        // A schema owns its layout for as long as its parsers can exist. Tests have no schema,
+        // so the layout is leaked instead.
+        let layout = Box::leak(Box::new(EventLayout::new(properties)));
+        Parser {
+            record: event_record,
+            properties,
+            layout,
+            cache: Mutex::new(ParseState::default()),
+        }
+    }
+
     fn find_property_size(
         &self,
         property: &Property,
         remaining_user_buffer: &[u8],
     ) -> ParserResult<usize> {
-        match property.info {
-            PropertyInfo::Value {
-                in_type, length, ..
-            } => {
-                // There are several cases
-                //  * regular case, where property.len() directly makes sense
-                //  * but EVENT_PROPERTY_INFO.length is an union, and (in its lengthPropertyIndex form) can refeer to another field
-                //    e.g.: the WinInet provider manifest has fields such as `<data name="Verb" inType="win:AnsiString" length="_VerbLength"/>`
-                //    In this case, we defer to TDH to know the right length.
+        // The regular case, where the size is in the schema. Pointer sizes come from the
+        // header flags.
+        if let Some(size) = layout::fixed_property_size(property, self.record.pointer_size()) {
+            return Ok(size);
+        }
 
-                // For pointer input type we can immediately infer the size based on the header flags.
-                if in_type == TdhInType::InTypePointer {
-                    return Ok(self.record.pointer_size());
-                }
-
-                let prop_len = match length {
-                    PropertyLength::Length(l) => l,
-                    PropertyLength::Index(_) => {
-                        // TODO optimize to cache the lookup, the problem is here this is called under an
-                        // exclusive mutex, so attempting to extract and cache a related property will
-                        // deadlock.
-                        return Ok(tdh::property_size(self.record, &property.name)? as usize);
-                    }
-                };
-
-                if prop_len > 0 {
-                    return Ok(prop_len as usize);
-                }
-
-                // Length is not set. We'll have to ask TDH for the right length.
-                // However, before doing so, there are some cases where we could determine ourselves.
-                // The following _very_ common property types can be short-circuited to prevent the expensive call.
-                // (that's taken from krabsetw)
-
-                match in_type {
-                    TdhInType::InTypeAnsiString => {
-                        let mut l = 0;
-                        for char in remaining_user_buffer {
-                            if char == &0 {
-                                l += 1; // include the final null byte
-                                break;
-                            }
-                            l += 1;
+        // Otherwise we'll have to ask TDH for the right length. This includes lengths and
+        // counts that refer to another field, e.g.: the WinInet provider manifest has fields
+        // such as `<data name="Verb" inType="win:AnsiString" length="_VerbLength"/>`.
+        // TODO optimize to cache that lookup. The problem is that this is called under an
+        // exclusive mutex, so attempting to extract and cache a related property would deadlock.
+        //
+        // However, before doing so, the following _very_ common property types without a
+        // length can be short-circuited to prevent the expensive call.
+        // (that's taken from krabsetw)
+        if let PropertyInfo::Value {
+            in_type,
+            length: PropertyLength::Length(0),
+            ..
+        } = property.info
+        {
+            match in_type {
+                TdhInType::InTypeAnsiString => {
+                    let mut l = 0;
+                    for char in remaining_user_buffer {
+                        if char == &0 {
+                            l += 1; // include the final null byte
+                            break;
                         }
-                        return Ok(l);
+                        l += 1;
                     }
-                    TdhInType::InTypeUnicodeString => {
-                        let mut l = 0;
-                        for bytes in remaining_user_buffer.chunks_exact(2) {
-                            if bytes[0] == 0 && bytes[1] == 0 {
-                                l += 2;
-                                break;
-                            }
+                    return Ok(l);
+                }
+                TdhInType::InTypeUnicodeString => {
+                    let mut l = 0;
+                    for bytes in remaining_user_buffer.chunks_exact(2) {
+                        if bytes[0] == 0 && bytes[1] == 0 {
                             l += 2;
+                            break;
                         }
-                        return Ok(l);
+                        l += 2;
                     }
-                    _ => (),
+                    return Ok(l);
                 }
-
-                Ok(tdh::property_size(self.record, &property.name)? as usize)
-            }
-            PropertyInfo::Array {
-                in_type,
-                length,
-                count,
-                ..
-            } => {
-                // For pointer input type we can immediately infer the size based on the header flags.
-                let prop_len = if in_type == TdhInType::InTypePointer {
-                    self.record.pointer_size()
-                } else {
-                    match length {
-                        PropertyLength::Length(l) => l as usize,
-                        PropertyLength::Index(_) => {
-                            // TODO optimize to cache the lookup, the problem is here this is called under an
-                            // exclusive mutex, so attempting to extract and cache a related property will
-                            // deadlock.
-                            return Ok(tdh::property_size(self.record, &property.name)? as usize);
-                        }
-                    }
-                };
-
-                let prop_count = match count {
-                    PropertyCount::Count(c) => c as usize,
-                    PropertyCount::Index(_) => {
-                        // TODO optimize to cache the lookup, the problem is here this is called under an
-                        // exclusive mutex, so attempting to extract and cache a related property will
-                        // deadlock.
-                        return Ok(tdh::property_size(self.record, &property.name)? as usize);
-                    }
-                };
-
-                if prop_len > 0 {
-                    return Ok(prop_len * prop_count);
-                }
-
-                Ok(tdh::property_size(self.record, &property.name)? as usize)
+                _ => (),
             }
         }
+
+        Ok(tdh::property_size(self.record, &property.name)? as usize)
     }
 
     fn find_property(&self, name: &str) -> ParserResult<PropertySlice<'schema, 'record>> {
-        // A poisoned cache is safe to reuse: `slices` and `last_cached_offset` only change
-        // together below, after every fallible step for that property, and nothing between the
-        // two updates can panic. A panic while the lock is held therefore leaves both fields
-        // describing the same prefix of the user buffer.
-        let mut cache = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        // Resolve the name to the index of the first property with that name.
+        let index = self.layout.find(name).ok_or(ParserError::NotFound)?;
 
-        // We may have extracted this property already
-        if let Some(p) = cache.slices.get(name) {
-            return Ok(*p);
+        let buffer = self.record.user_buffer();
+        let pointer_size = self.record.pointer_size();
+        let out_of_bounds =
+            || ParserError::PropertyError("Property length out of buffer bounds".to_owned());
+
+        // Fast path: every property before the first payload-dependent one has a start and
+        // size that are fixed by the schema. No per-event state is needed.
+        let first_dynamic = self.layout.first_dynamic(pointer_size);
+        if index < first_dynamic {
+            let start = self.layout.fixed_offset(index, pointer_size);
+            let end = self.layout.fixed_offset(index + 1, pointer_size);
+            // Offsets are cumulative, so this also covers every property before this one.
+            return Ok(PropertySlice {
+                property: &self.properties[index],
+                buffer: buffer.get(start..end).ok_or_else(out_of_bounds)?,
+            });
         }
+        let base = self.layout.fixed_offset(first_dynamic, pointer_size);
 
-        let last_cached_property = cache.slices.len();
-        let properties_not_parsed_yet = match self.properties.get(last_cached_property..) {
-            Some(s) => s,
-            // If we've parsed every property already, that means no property matches this name
-            None => return Err(ParserError::NotFound),
-        };
-
-        for property in properties_not_parsed_yet {
-            let remaining_user_buffer =
-                match self.record.user_buffer().get(cache.last_cached_offset..) {
-                    None => {
-                        return Err(ParserError::PropertyError(
-                            "Invalid buffer bounds".to_owned(),
-                        ))
-                    }
-                    Some(s) => s,
-                };
-
-            let prop_size = self.find_property_size(property, remaining_user_buffer)?;
-            let property_buffer = match remaining_user_buffer.get(..prop_size) {
-                None => {
-                    return Err(ParserError::PropertyError(
-                        "Property length out of buffer bounds".to_owned(),
-                    ))
-                }
-                Some(s) => s,
-            };
-
-            let prop_slice = PropertySlice {
-                property,
-                buffer: property_buffer,
-            };
-            // Borrow the name from the schema slice (lifetime `'schema`) to avoid a heap
-            // allocation per property per event.
-            cache.slices.insert(property.name.as_str(), prop_slice);
-            cache.last_cached_offset += prop_size;
-
-            if property.name == name {
-                return Ok(prop_slice);
+        // Slow path: walk the payload forward from the last property whose end is known.
+        //
+        // A poisoned cache is safe to reuse: a walked offset is only counted in `resolved` once
+        // it is stored, after every fallible step for that property. A panic while the lock is
+        // held therefore leaves `resolved` offsets that all describe the user buffer.
+        let mut state = self.cache.lock().unwrap_or_else(PoisonError::into_inner);
+        let slot = index - first_dynamic;
+        while state.resolved <= slot {
+            let start = state.start(state.resolved, base);
+            // A fixed-size prefix that overruns the payload means the payload-dependent
+            // properties can't be located.
+            let remaining = buffer.get(start..).ok_or_else(out_of_bounds)?;
+            let property = &self.properties[first_dynamic + state.resolved];
+            let size = self.find_property_size(property, remaining)?;
+            if size > remaining.len() {
+                return Err(out_of_bounds());
             }
+            // Within the payload, whose length is a `u16`, so this can't fail.
+            let end = <u16 as std::convert::TryFrom<usize>>::try_from(start + size)
+                .map_err(|_| out_of_bounds())?;
+            state.push_end(end);
         }
 
-        Err(ParserError::NotFound)
+        Ok(PropertySlice {
+            property: &self.properties[index],
+            buffer: &buffer[state.start(slot, base)..state.end(slot)],
+        })
     }
 
     #[cfg(feature = "serde")]
@@ -915,11 +920,7 @@ mod tests {
                 length: PropertyLength::Length(data.len() as u16),
             },
         };
-        let parser = Parser {
-            properties: std::slice::from_ref(&property),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
         parser.try_parse::<String>("Sid")
     }
 
@@ -989,11 +990,7 @@ mod tests {
                 length: PropertyLength::Length(data.len() as u16),
             },
         };
-        let parser = Parser {
-            properties: std::slice::from_ref(&property),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
 
         check(&parser);
     }
@@ -1053,11 +1050,7 @@ mod tests {
                 length: PropertyLength::Length(data.len() as u16),
             },
         };
-        let parser = Parser {
-            properties: std::slice::from_ref(&property),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
         parser.try_parse::<String>("Str")
     }
 
@@ -1135,11 +1128,7 @@ mod tests {
                 length: PropertyLength::Length(data.len() as u16),
             },
         };
-        let parser = Parser {
-            properties: std::slice::from_ref(&property),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
 
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = parser.cache.lock().unwrap();
@@ -1174,11 +1163,7 @@ mod tests {
                 },
             })
             .collect();
-        let parser = Parser {
-            properties: &properties,
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, &properties);
 
         assert_eq!(parser.try_parse::<u32>("First").unwrap(), 11);
 
@@ -1204,11 +1189,7 @@ pub(crate) fn parser_for_test_property<'schema, 'record>(
     record: &'record EventRecord,
     property: &'schema Property,
 ) -> Parser<'schema, 'record> {
-    Parser {
-        properties: std::slice::from_ref(property),
-        record,
-        cache: Mutex::new(CachedSlices::default()),
-    }
+    Parser::from_properties(record, std::slice::from_ref(property))
 }
 
 #[cfg(test)]

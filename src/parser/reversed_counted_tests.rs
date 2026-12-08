@@ -1,10 +1,9 @@
 // Hypothesis under native TDH verification: the count is big-endian;
 // the Unicode payload remains UTF-16LE and the tested ANSI payload is ASCII.
-use super::{CachedSlices, Parser, ParserError, ParserResult};
+use super::{Parser, ParserError, ParserResult};
 use crate::native::tdh_types::{Property, TdhOutType};
 use crate::EventRecord;
 use std::convert::TryFrom;
-use std::sync::Mutex;
 use windows::Win32::System::Diagnostics::Etw::{
     EVENT_PROPERTY_INFO, EVENT_PROPERTY_INFO_0, EVENT_PROPERTY_INFO_0_0, EVENT_PROPERTY_INFO_1,
     EVENT_PROPERTY_INFO_2, EVENT_RECORD, TDH_INTYPE_REVERSEDCOUNTEDANSISTRING,
@@ -34,11 +33,7 @@ fn parse_property(in_type: u16, data: &[u8]) -> ParserResult<String> {
         UserDataLength: length,
         ..Default::default()
     });
-    let parser = Parser {
-        properties: std::slice::from_ref(&property),
-        record: &record,
-        cache: Mutex::new(CachedSlices::default()),
-    };
+    let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
     parser.try_parse("Str")
 }
 

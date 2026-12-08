@@ -34,11 +34,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(8, 1);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         let correct = parser.try_parse::<u32>("Value");
         let wrong = parser.try_parse::<f32>("Value");
         println!("SCALAR u32={correct:?} f32={wrong:?}");
@@ -58,11 +54,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(8, 2);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         let correct = parser.try_parse::<&[u32]>("Value");
         let wrong = parser.try_parse::<&[i32]>("Value");
         println!("ARRAY u32={correct:?} i32={wrong:?}");
@@ -82,11 +74,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(0x7ffe, 1);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         let value = parser.try_parse::<u32>("Value");
         println!("UNKNOWN u32={value:?}");
         assert!(
@@ -104,11 +92,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(20, 1);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert_eq!(parser.try_parse::<i32>("Value").unwrap(), 42);
     }
 
@@ -125,11 +109,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(16, 1);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert_eq!(parser.try_parse::<u32>("Value").unwrap(), 42);
     }
 
@@ -146,11 +126,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(16, 1);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert_eq!(parser.try_parse::<u64>("Value").unwrap(), data[0]);
         assert!(matches!(
             parser.try_parse::<u32>("Value"),
@@ -170,11 +146,7 @@ mod type_mismatch_probe {
         if let PropertyInfo::Value { ref mut length, .. } = prop.info {
             *length = PropertyLength::Length(8);
         }
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert_eq!(parser.try_parse::<i64>("Value").unwrap(), data[0]);
         assert_eq!(parser.try_parse::<u64>("Value").unwrap(), data[0] as u64);
     }
@@ -188,11 +160,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(8, 1);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert!(matches!(
             parser.try_parse::<Pointer>("Value"),
             Err(ParserError::InvalidType)
@@ -213,11 +181,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(16, 1);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert!(parser.try_parse::<Pointer>("Value").is_err());
     }
     #[test]
@@ -232,11 +196,7 @@ mod type_mismatch_probe {
         if let PropertyInfo::Array { ref mut length, .. } = prop.info {
             *length = PropertyLength::Length(3);
         }
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert!(matches!(
             parser.try_parse::<&[u32]>("Value"),
             Err(ParserError::LengthMismatch)
@@ -252,11 +212,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(8, 2);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert!(
             matches!(parser.try_parse::<&[u32]>("Value"), Err(ParserError::PropertyError(message)) if message == "buffer alignment mismatch")
         );
@@ -270,11 +226,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(8, 1);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert_eq!(parser.try_parse::<u32>("Value").unwrap(), u32::MAX);
         assert!(matches!(
             parser.try_parse::<i32>("Value"),
@@ -291,11 +243,7 @@ mod type_mismatch_probe {
             ..Default::default()
         });
         let prop = property(0x7ffe, 2);
-        let parser = Parser {
-            properties: std::slice::from_ref(&prop),
-            record: &record,
-            cache: Mutex::new(CachedSlices::default()),
-        };
+        let parser = Parser::from_properties(&record, std::slice::from_ref(&prop));
         assert!(matches!(
             parser.try_parse::<&[u32]>("Value"),
             Err(ParserError::InvalidType)
