@@ -2,7 +2,8 @@ use super::{PropSer, PropSerable};
 use crate::native::tdh_types::{
     Property, PropertyCount, PropertyInfo, PropertyLength, TdhInType, TdhOutType,
 };
-use crate::parser::parser_for_test_property;
+use crate::parser::layout::EventLayout;
+use crate::parser::Parser;
 use crate::EventRecord;
 use serde::ser::{SerializeMap, Serializer};
 use windows::Win32::System::Diagnostics::Etw::EVENT_RECORD;
@@ -39,7 +40,9 @@ fn serialize_unaligned(
     };
     raw.EventHeader.Flags = flags;
     let record = EventRecord(raw);
-    let parser = parser_for_test_property(&record, &property);
+    let properties = std::slice::from_ref(&property);
+    let layout = EventLayout::new(properties);
+    let parser = Parser::with_layout(&record, properties, &layout);
     let PropSer(handler) = property.get_parser().expect("array serializer");
     let mut map = serde_json::value::Serializer.serialize_map(Some(1))?;
     handler.ser::<serde_json::value::Serializer>(&mut map, &property, &parser, &record)?;

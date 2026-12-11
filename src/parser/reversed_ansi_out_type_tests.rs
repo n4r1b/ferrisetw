@@ -1,9 +1,8 @@
-use super::{CachedSlices, Parser, ParserError, ParserResult};
+use super::{EventLayout, Parser, ParserError, ParserResult};
 use crate::native::tdh_types::{Property, TdhOutType};
 use crate::EventRecord;
 use std::convert::TryFrom;
 use std::mem::{size_of, size_of_val};
-use std::sync::Mutex;
 use windows::core::PWSTR;
 use windows::Win32::System::Diagnostics::Etw::{
     DecodingSourceWbem, TdhFormatProperty, EVENT_PROPERTY_INFO, EVENT_PROPERTY_INFO_0,
@@ -47,11 +46,8 @@ fn parse(out_type: u16, bytes: &[u8]) -> ParserResult<String> {
         UserDataLength: length,
         ..Default::default()
     });
-    let parser = Parser {
-        properties: std::slice::from_ref(&property),
-        record: &record,
-        cache: Mutex::new(CachedSlices::default()),
-    };
+    let layout = EventLayout::new(std::slice::from_ref(&property));
+    let parser = Parser::with_layout(&record, std::slice::from_ref(&property), &layout);
     parser.try_parse("Str")
 }
 
