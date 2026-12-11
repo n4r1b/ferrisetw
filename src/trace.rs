@@ -26,6 +26,7 @@ use crate::utils;
 use crate::EventRecord;
 use crate::SchemaLocator;
 
+pub use crate::native::etw_types::ClockType;
 pub use crate::native::etw_types::DumpFileLoggingMode;
 pub use crate::native::etw_types::LoggingMode;
 
@@ -343,6 +344,7 @@ pub struct TraceBuilder<T: RealTimeTraceTrait> {
     name: String,
     etl_dump_file: Option<DumpFileParams>,
     properties: TraceProperties,
+    clock_type: ClockType,
     rt_callback_data: RealTimeCallbackData,
     stop_if_exist: bool,
     stack_events: Vec<KernelStackEvent>,
@@ -367,6 +369,7 @@ impl UserTrace {
             stop_if_exist: true,
             stack_events: Vec::new(),
             raw_timestamps: false,
+            clock_type: ClockType::default(),
             trace_kind: PhantomData,
         }
     }
@@ -398,6 +401,7 @@ impl KernelTrace {
             stop_if_exist: true,
             stack_events: Vec::new(),
             raw_timestamps: false,
+            clock_type: ClockType::default(),
             trace_kind: PhantomData,
         };
         // Not all names are valid. Let's use the setter to check them for us
@@ -644,6 +648,14 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
         self
     }
 
+    /// Define the clock that stamps the events of the trace.
+    ///
+    /// Defaults to [`ClockType::QueryPerformanceCounter`]. See [`ClockType`] for the trade-offs of each clock.
+    pub fn set_clock_type(mut self, clock_type: ClockType) -> Self {
+        self.clock_type = clock_type;
+        self
+    }
+
     /// Define a dump file for the events.
     ///
     /// If set, events will be dumped to a file on disk.<br/>
@@ -746,6 +758,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
                 .as_ref()
                 .map(|(path, params, max_size)| (path.as_ucstr(), *params, *max_size)),
             &self.properties,
+            self.clock_type,
             flags,
         )?;
 
@@ -891,6 +904,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
                         .as_ref()
                         .map(|(path, params, max_size)| (path.as_ucstr(), *params, *max_size)),
                     &self.properties,
+                    self.clock_type,
                     flags,
                 ),
                 ControlHandle { Value: 0 },
@@ -1026,6 +1040,7 @@ pub fn stop_trace_by_name(trace_name: &str) -> TraceResult<()> {
         &wide_name,
         None, // MSDN says the dump file name (if any) must be populated for a EVENT_TRACE_CONTROL_STOP, but experience shows this is not necessary.
         &trace_properties,
+        ClockType::default(),
         flags,
     );
 
@@ -1091,6 +1106,7 @@ mod test {
                 &wide_name,
                 None,
                 &TraceProperties::default(),
+                ClockType::default(),
                 Etw::EVENT_TRACE_FLAG::default(),
             );
             let query =
@@ -1175,6 +1191,7 @@ mod test {
             &wide_name,
             None,
             &TraceProperties::default(),
+            ClockType::default(),
             Etw::EVENT_TRACE_FLAG::default(),
         );
         let query =
@@ -1215,6 +1232,27 @@ mod test {
 
         let group_mask = kernel_group_mask(&[image_load, object_manager, custom]).unwrap();
         assert_eq!(group_mask.masks, [image_load_flags, 0, 0, 0, 0x41, 0, 0, 0]);
+    }
+
+    #[test]
+    fn user_trace_defaults_to_qpc_clock() {
+        let builder = UserTrace::new();
+
+        assert_eq!(builder.clock_type, ClockType::QueryPerformanceCounter);
+    }
+
+    #[test]
+    fn kernel_trace_defaults_to_qpc_clock() {
+        let builder = KernelTrace::new();
+
+        assert_eq!(builder.clock_type, ClockType::QueryPerformanceCounter);
+    }
+
+    #[test]
+    fn raw_kernel_trace_uses_qpc_clock() {
+        let builder = KernelTrace::new().with_raw_timestamps();
+
+        assert_eq!(builder.clock_type, ClockType::QueryPerformanceCounter);
     }
 
     #[test]
