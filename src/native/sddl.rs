@@ -5,17 +5,17 @@ use windows::Win32::Foundation::ERROR_INVALID_SID;
 /// SDDL native error
 #[derive(Debug)]
 pub enum SddlNativeError {
-    /// Represents an error parsing the SID into a String
-    #[deprecated(
-        note = "no longer returned: SIDs are formatted directly rather than decoded from ConvertSidToStringSidA's output"
-    )]
+    /// Represents an error decoding a SID string as UTF-8.
+    ///
+    /// The SID parser no longer emits this variant: SIDs are now formatted directly rather than
+    /// decoded from `ConvertSidToStringSidA`'s output. It is kept for compatibility, and can still
+    /// be constructed through `From<Utf8Error>`.
     SidParseError(Utf8Error),
     /// Represents an standard IO Error
     IoError(std::io::Error),
 }
 
 impl From<Utf8Error> for SddlNativeError {
-    #[allow(deprecated)]
     fn from(err: Utf8Error) -> Self {
         SddlNativeError::SidParseError(err)
     }
@@ -23,7 +23,6 @@ impl From<Utf8Error> for SddlNativeError {
 
 impl std::fmt::Display for SddlNativeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        #[allow(deprecated)]
         match self {
             Self::SidParseError(e) => write!(f, "sid parse error {}", e),
             Self::IoError(e) => write!(f, "i/o error {}", e),
