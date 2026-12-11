@@ -21,7 +21,7 @@ fn shutdown_drains_callbacks_after_close_pending() {
     let _registration = Registration;
     let bytes = tlg::Guid::from_name("FerrisETW.Issue62.ShutdownProbe").to_utf8_bytes();
     let guid: GUID = std::str::from_utf8(&bytes).unwrap().try_into().unwrap();
-    for shutdown_early in [false, true] {
+    for (shutdown_early, explicit_close) in [(false, false), (true, false), (true, true)] {
         let (seen_tx, seen_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel();
         let release_rx = Arc::new(Mutex::new(release_rx));
@@ -94,9 +94,16 @@ fn shutdown_drains_callbacks_after_close_pending() {
             }
             trace.stop().expect("stop control session");
         } else {
-            let stopped = trace.stop();
+            let stopped = if explicit_close {
+                trace.close()
+            } else {
+                trace.stop().map(|()| false)
+            };
             release_tx.send(()).expect("release first callback");
-            stopped.expect("stop test session");
+            let pending = stopped.expect("shut down test session");
+            if explicit_close {
+                assert!(pending, "close should report the running callback");
+            }
         }
         finished_rx
             .recv_timeout(Duration::from_secs(10))
@@ -107,7 +114,7 @@ fn shutdown_drains_callbacks_after_close_pending() {
         assert_eq!(
             received,
             (0..=64).map(Some).collect::<Vec<_>>(),
-            "unexpected markers (early shutdown: {shutdown_early})"
+            "unexpected markers (early shutdown: {shutdown_early}, close: {explicit_close})"
         );
     }
 }
