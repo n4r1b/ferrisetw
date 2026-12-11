@@ -51,5 +51,14 @@ fn process_from_file(input_file: PathBuf) -> usize {
 
     let n_events = trace.events_handled();
     println!("Read {} events from file", n_events);
+
+    // EOF finishes processing, but leaves the consumer open for another pass.
+    FileTrace::process_from_handle(handle).unwrap();
+    assert_eq!(trace.events_handled() - n_events, n_events);
+    assert!(
+        !trace.close().unwrap(),
+        "completed file trace closed with pending callbacks"
+    );
+    assert!(FileTrace::process_from_handle(handle).is_err());
     n_events
 }

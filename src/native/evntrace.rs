@@ -2,7 +2,7 @@
 //!
 //! This module makes sure the calls are safe memory-wise, but does not attempt to ensure they are called in the right order.<br/>
 //! Thus, you should prefer using `UserTrace`s, `KernelTrace`s and `TraceBuilder`s, that will ensure these API are correctly used.
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::panic::AssertUnwindSafe;
 use std::sync::Arc;
@@ -46,21 +46,11 @@ pub enum EvntraceNativeError {
 
 pub(crate) type EvntraceNativeResult<T> = Result<T, EvntraceNativeError>;
 
-/// When a trace is closing, it is possible that every past events have not been processed yet.
-/// These events will still be fed to the callback, **after** the trace has been closed
-/// (see `ERROR_CTX_CLOSE_PENDING` in https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-closetrace#remarks)
-/// Also, there is no way to tell which callback invocation is the last one.
+/// Keeps callback data alive while a trace is open or draining after close.
 ///
-/// But, we would like to free memory used by the callbacks when we're done!
-/// Since that is not possible, let's discard every callback run after we've called `CloseTrace`.
-/// That's the purpose of this set.
-///
-/// TODO: it _might_ be possible to know whether we've processed the last buffered event, as
-///       ControlTraceW(EVENT_TRACE_CONTROL_QUERY) _might_ tell us if the buffers are empty or not.
-///       In case the trace is in ERROR_CTX_CLOSE_PENDING state, we could call this after every
-///       callback so that we know when to actually free memory used by the (now useless) callback.
-///       Maybe also setting the BufferCallback in EVENT_TRACE_LOGFILEW may help us.
-///       That's <https://github.com/n4r1b/ferrisetw/issues/62>
+/// `CloseTrace` can return `ERROR_CTX_CLOSE_PENDING` while buffered events are still
+/// being delivered. Keep the registration until a successful close and, if close
+/// is pending, until the outstanding processing calls have returned.
 static UNIQUE_VALID_CONTEXTS: UniqueValidContexts = UniqueValidContexts::new();
 
 #[cfg(test)]
@@ -74,7 +64,7 @@ mod startup_tests {
         let callback = Box::new(Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
             crate::trace::TraceKind::User,
         ))));
-        let context = callback.as_ref() as *const Arc<CallbackData> as *const c_void;
+        let context = Arc::as_ptr(callback.as_ref()) as *const c_void;
         let missing = U16CString::from_str(format!(
             "ferrisetw-missing-{}-{}.etl",
             std::process::id(),
@@ -84,7 +74,7 @@ mod startup_tests {
         let result = open_trace(SubscriptionSource::FromFile(missing), &callback);
         let still_registered = UNIQUE_VALID_CONTEXTS.is_valid(context);
         if still_registered {
-            UNIQUE_VALID_CONTEXTS.remove(context);
+            UNIQUE_VALID_CONTEXTS.remove_context(callback.as_ref());
         }
         assert!(matches!(result, Err(EvntraceNativeError::IoError(_))));
         assert!(
@@ -98,12 +88,12 @@ mod startup_tests {
         let callback = Box::new(Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
             crate::trace::TraceKind::User,
         ))));
-        let context = callback.as_ref() as *const Arc<CallbackData> as *const c_void;
-        assert!(UNIQUE_VALID_CONTEXTS.insert(context).is_ok());
+        let context = Arc::as_ptr(callback.as_ref()) as *const c_void;
+        assert!(UNIQUE_VALID_CONTEXTS.insert(callback.as_ref()).is_ok());
         let missing = U16CString::from_str("ferrisetw-nonexistent.etl").unwrap();
         let result = open_trace(SubscriptionSource::FromFile(missing), &callback);
         let still_registered = UNIQUE_VALID_CONTEXTS.is_valid(context);
-        UNIQUE_VALID_CONTEXTS.remove(context);
+        UNIQUE_VALID_CONTEXTS.remove_context(callback.as_ref());
         assert!(matches!(result, Err(EvntraceNativeError::AlreadyExist)));
         assert!(
             still_registered,
@@ -111,35 +101,113 @@ mod startup_tests {
         );
     }
 }
-struct UniqueValidContexts(Lazy<Mutex<HashSet<u64>>>);
+struct ContextRegistration {
+    callback_data: Arc<CallbackData>,
+    trace_handle: Option<u64>,
+    processing_calls: usize,
+    close_pending: bool,
+}
+
+struct UniqueValidContexts(Lazy<Mutex<HashMap<u64, ContextRegistration>>>);
 enum ContextError {
     AlreadyExist,
 }
 
 impl UniqueValidContexts {
     pub const fn new() -> Self {
-        Self(Lazy::new(|| Mutex::new(HashSet::new())))
+        Self(Lazy::new(|| Mutex::new(HashMap::new())))
     }
-    /// The set stays consistent even if a thread panicked while holding the lock, so a poisoned
+    /// The registry stays consistent even if a thread panicked while holding the lock, so a poisoned
     /// lock is recovered rather than propagated.
-    fn contexts(&self) -> MutexGuard<'_, HashSet<u64>> {
+    fn contexts(&self) -> MutexGuard<'_, HashMap<u64, ContextRegistration>> {
         self.0.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Insert if it did not exist previously
-    fn insert(&self, ctx_ptr: *const c_void) -> Result<(), ContextError> {
-        match self.contexts().insert(ctx_ptr as u64) {
-            true => Ok(()),
-            false => Err(ContextError::AlreadyExist),
+    /// Insert a context and keep an owning `Arc` until its trace has stopped.
+    fn insert(&self, callback_data: &Arc<CallbackData>) -> Result<(), ContextError> {
+        let context = Arc::as_ptr(callback_data) as u64;
+        let mut contexts = self.contexts();
+        if contexts.contains_key(&context) {
+            return Err(ContextError::AlreadyExist);
+        }
+        contexts.insert(
+            context,
+            ContextRegistration {
+                callback_data: Arc::clone(callback_data),
+                trace_handle: None,
+                processing_calls: 0,
+                close_pending: false,
+            },
+        );
+        Ok(())
+    }
+
+    fn associate_trace(&self, ctx_ptr: *const c_void, trace_handle: TraceHandle) {
+        if let Some(context) = self.contexts().get_mut(&(ctx_ptr as u64)) {
+            context.trace_handle = Some(trace_handle.Value);
         }
     }
 
-    fn remove(&self, ctx_ptr: *const c_void) {
-        self.contexts().remove(&(ctx_ptr as u64));
+    fn remove_context(&self, callback_data: &Arc<CallbackData>) {
+        let context = Arc::as_ptr(callback_data) as u64;
+        let removed = self.contexts().remove(&context);
+        drop(removed);
     }
 
-    pub fn is_valid(&self, ctx_ptr: *const c_void) -> bool {
-        self.contexts().contains(&(ctx_ptr as u64))
+    fn begin_processing(&self, trace_handle: TraceHandle) -> Option<Arc<CallbackData>> {
+        let mut contexts = self.contexts();
+        let registration = contexts.values_mut().find(|registration| {
+            registration.trace_handle == Some(trace_handle.Value) && !registration.close_pending
+        })?;
+        registration.processing_calls += 1;
+        Some(Arc::clone(&registration.callback_data))
+    }
+
+    fn end_processing(&self, callback_data: &Arc<CallbackData>) {
+        let key = Arc::as_ptr(callback_data) as u64;
+        let removed = {
+            let mut contexts = self.contexts();
+            let Some(registration) = contexts.get_mut(&key) else {
+                return;
+            };
+            registration.processing_calls -= 1;
+            if registration.processing_calls == 0 && registration.close_pending {
+                contexts.remove(&key)
+            } else {
+                None
+            }
+        };
+        drop(removed);
+    }
+
+    fn mark_close_pending(&self, callback_data: &Arc<CallbackData>) {
+        let key = Arc::as_ptr(callback_data) as u64;
+        let removed = {
+            let mut contexts = self.contexts();
+            let Some(registration) = contexts.get_mut(&key) else {
+                return;
+            };
+            registration.close_pending = true;
+            // ProcessTrace may already have returned on another thread.
+            if registration.processing_calls == 0 {
+                contexts.remove(&key)
+            } else {
+                None
+            }
+        };
+        // A callback capture can run application code when dropped.
+        drop(removed);
+    }
+
+    #[cfg(test)]
+    fn is_valid(&self, ctx_ptr: *const c_void) -> bool {
+        self.contexts().contains_key(&(ctx_ptr as u64))
+    }
+
+    fn acquire(&self, ctx_ptr: *const c_void) -> Option<Arc<CallbackData>> {
+        self.contexts()
+            .get(&(ctx_ptr as u64))
+            .map(|context| Arc::clone(&context.callback_data))
     }
 }
 
@@ -153,25 +221,10 @@ extern "system" fn trace_callback_thunk(p_record: *mut Etw::EVENT_RECORD) {
 
         if let Some(event_record) = record_from_ptr {
             let p_user_context = event_record.user_context();
-            if !UNIQUE_VALID_CONTEXTS.is_valid(p_user_context) {
-                return;
-            }
-            let p_callback_data = p_user_context.cast::<Arc<CallbackData>>();
-            let callback_data = unsafe {
-                // Safety:
-                //  * the API of this create guarantees this points to a `CallbackData` already allocated and created
-                //  * we've just checked using UNIQUE_VALID_CONTEXTS that this `CallbackData` has not been dropped
-                //  * the API of this crate guarantees this `CallbackData` is not mutated from another thread during the trace:
-                //      * we're the only one to change CallbackData::events_handled (and that's an atomic, so it's fine)
-                //      * the list of Providers is a constant (may change in the future with #54)
-                //      * the schema_locator only has interior mutability
-                p_callback_data.as_ref()
-            };
-            if let Some(callback_data) = callback_data {
-                // The UserContext is owned by the `Trace` object. When it is dropped, so will the UserContext.
-                // We clone it now, so that the original Arc can be safely dropped at all times, but the callback data (including the closure captured context) will still be alive until the callback ends.
-                let cloned_arc = Arc::clone(callback_data);
-                cloned_arc.on_event(event_record);
+            if let Some(callback_data) = UNIQUE_VALID_CONTEXTS.acquire(p_user_context) {
+                // The registry clone keeps callback data alive while this callback executes,
+                // including callbacks delivered after CloseTrace reports pending.
+                callback_data.on_event(event_record);
             }
         }
     })) {
@@ -277,7 +330,7 @@ pub(crate) fn open_trace_with_mode(
     );
 
     let context = log_file.context_ptr();
-    if let Err(ContextError::AlreadyExist) = UNIQUE_VALID_CONTEXTS.insert(context) {
+    if let Err(ContextError::AlreadyExist) = UNIQUE_VALID_CONTEXTS.insert(callback_data.as_ref()) {
         // That's probably possible to get multiple handles to the same trace, by opening them multiple times.
         // But that's left as a future TODO. Making things right and safe is difficult enough with a single opening of the trace already.
         return Err(EvntraceNativeError::AlreadyExist);
@@ -294,9 +347,10 @@ pub(crate) fn open_trace_with_mode(
 
     if filter_invalid_trace_handles(trace_handle).is_none() {
         let error = std::io::Error::last_os_error();
-        UNIQUE_VALID_CONTEXTS.remove(context);
+        UNIQUE_VALID_CONTEXTS.remove_context(callback_data.as_ref());
         Err(EvntraceNativeError::IoError(error))
     } else {
+        UNIQUE_VALID_CONTEXTS.associate_trace(context, trace_handle);
         Ok(trace_handle)
     }
 }
@@ -413,6 +467,7 @@ pub(crate) fn process_trace(trace_handle: TraceHandle) -> EvntraceNativeResult<(
     if filter_invalid_trace_handles(trace_handle).is_none() {
         Err(EvntraceNativeError::InvalidHandle)
     } else {
+        let processing = UNIQUE_VALID_CONTEXTS.begin_processing(trace_handle);
         let result = unsafe {
             // We want to start processing events as soon as January 1601.
             // * for ETL file traces, this is fine, this means "process everything from the file"
@@ -422,6 +477,9 @@ pub(crate) fn process_trace(trace_handle: TraceHandle) -> EvntraceNativeResult<(
         }
         .ok();
 
+        if let Some(callback_data) = processing {
+            UNIQUE_VALID_CONTEXTS.end_processing(&callback_data);
+        }
         result.map_err(|err| {
             EvntraceNativeError::IoError(std::io::Error::from_raw_os_error(err.code().0))
         })
@@ -497,15 +555,17 @@ pub(crate) fn close_trace(
     match filter_invalid_trace_handles(trace_handle) {
         None => Err(EvntraceNativeError::InvalidHandle),
         Some(handle) => {
-            // By contruction, only one Provider used this context in its callback. It is safe to remove it, it won't be used by anyone else.
-            UNIQUE_VALID_CONTEXTS
-                .remove(callback_data.as_ref() as *const Arc<CallbackData> as *const c_void);
-
             let status = unsafe { Etw::CloseTrace(handle) }.ok();
 
             match status {
-                Ok(()) => Ok(false),
-                Err(err) if err.code() == ERROR_CTX_CLOSE_PENDING.to_hresult() => Ok(true),
+                Ok(()) => {
+                    UNIQUE_VALID_CONTEXTS.remove_context(callback_data.as_ref());
+                    Ok(false)
+                }
+                Err(err) if err.code() == ERROR_CTX_CLOSE_PENDING.to_hresult() => {
+                    UNIQUE_VALID_CONTEXTS.mark_close_pending(callback_data.as_ref());
+                    Ok(true)
+                }
                 Err(err) => Err(EvntraceNativeError::IoError(
                     std::io::Error::from_raw_os_error(err.code().0),
                 )),
@@ -535,12 +595,68 @@ pub(crate) fn query_info(class: TraceInformation, buf: &mut [u8]) -> EvntraceNat
 #[cfg(test)]
 mod context_tests {
     use super::*;
+    use crate::trace::callback_data::RealTimeCallbackData;
+
+    fn registered_context(contexts: &UniqueValidContexts) -> (Arc<CallbackData>, TraceHandle) {
+        let callback = Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
+            crate::trace::TraceKind::User,
+        )));
+        let handle = TraceHandle { Value: 1 };
+        assert!(contexts.insert(&callback).is_ok());
+        contexts.associate_trace(Arc::as_ptr(&callback).cast(), handle);
+        (callback, handle)
+    }
+
+    #[test]
+    fn processing_can_finish_before_the_handle_is_closed() {
+        let contexts = UniqueValidContexts::new();
+        let (callback, handle) = registered_context(&contexts);
+        let context = Arc::as_ptr(&callback).cast();
+
+        for _ in 0..2 {
+            let processing = contexts.begin_processing(handle).unwrap();
+            contexts.end_processing(&processing);
+            assert!(contexts.is_valid(context));
+        }
+
+        contexts.remove_context(&callback);
+        assert!(!contexts.is_valid(context));
+    }
+
+    #[test]
+    fn pending_close_keeps_context_until_all_processing_calls_finish() {
+        let contexts = UniqueValidContexts::new();
+        let (callback, handle) = registered_context(&contexts);
+        let context = Arc::as_ptr(&callback).cast();
+        let first = contexts.begin_processing(handle).unwrap();
+        let second = contexts.begin_processing(handle).unwrap();
+
+        contexts.mark_close_pending(&callback);
+        contexts.end_processing(&second);
+        assert!(contexts.acquire(context).is_some());
+
+        contexts.end_processing(&first);
+        assert!(!contexts.is_valid(context));
+    }
+
+    #[test]
+    fn pending_close_releases_context_if_processing_just_finished() {
+        let contexts = UniqueValidContexts::new();
+        let (callback, handle) = registered_context(&contexts);
+        let processing = contexts.begin_processing(handle).unwrap();
+        contexts.end_processing(&processing);
+        contexts.mark_close_pending(&callback);
+        assert!(!contexts.is_valid(Arc::as_ptr(&callback).cast()));
+    }
 
     #[test]
     fn poisoned_contexts_lock_is_recovered() {
         let contexts = UniqueValidContexts::new();
-        let ctx = 0x1000 as *const c_void;
-        assert!(contexts.insert(ctx).is_ok());
+        let callback = Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
+            crate::trace::TraceKind::User,
+        )));
+        let ctx = Arc::as_ptr(&callback) as *const c_void;
+        assert!(contexts.insert(&callback).is_ok());
 
         let _ = std::panic::catch_unwind(|| {
             let _guard = contexts.0.lock().unwrap();
@@ -550,11 +666,12 @@ mod context_tests {
 
         assert!(contexts.is_valid(ctx));
         assert!(matches!(
-            contexts.insert(ctx),
+            contexts.insert(&callback),
             Err(ContextError::AlreadyExist)
         ));
-        contexts.remove(ctx);
+        contexts.remove_context(&callback);
         assert!(!contexts.is_valid(ctx));
-        assert!(contexts.insert(ctx).is_ok());
+        assert!(contexts.insert(&callback).is_ok());
+        contexts.remove_context(&callback);
     }
 }
