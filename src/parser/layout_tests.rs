@@ -53,19 +53,6 @@ fn record(payload: &[u8], pointer_size: usize) -> EventRecord {
     EventRecord(raw)
 }
 
-fn with_layout<'s, 'r>(
-    record: &'r EventRecord,
-    properties: &'s [Property],
-    layout: &'s EventLayout,
-) -> Parser<'s, 'r> {
-    Parser {
-        properties,
-        record,
-        layout,
-        cache: Mutex::new(ParseState::default()),
-    }
-}
-
 /// Size of `property` at the start of `remaining`, worked out from the TDH rules directly
 /// rather than with [`layout::fixed_property_size`] or [`Parser::find_property_size`].
 ///
@@ -259,7 +246,7 @@ fn values_match_hand_decoded_payload() {
         let payload = file_create_payload(pointer_size);
         let record = record(&payload, pointer_size);
         for order in &orders {
-            let parser = with_layout(&record, &properties, &layout);
+            let parser = Parser::with_layout(&record, &properties, &layout);
             for name in order.iter().chain(order.iter()) {
                 check(&parser, name, pointer_size);
             }
@@ -429,7 +416,7 @@ fn fixed_offsets_match_hand_computed_values() {
         payload.extend_from_slice(&name);
         payload.extend_from_slice(&[0xA0, 0xA1, 0xA2, 0xA3]);
         let record = record(&payload, pointer_size);
-        let parser = with_layout(&record, &properties, &layout);
+        let parser = Parser::with_layout(&record, &properties, &layout);
         // Read the last property first, then the rest, so the walk starts from the layout.
         let mut reads = vec![("After", expected[6] + name.len(), 4)];
         for index in 0..6 {
@@ -459,7 +446,7 @@ fn every_access_order_matches_sequential_walk() {
         for pointer_size in [8, 4] {
             let payload = file_create_payload(pointer_size);
             let record = record(&payload, pointer_size);
-            let parser = with_layout(&record, &properties, &layout);
+            let parser = Parser::with_layout(&record, &properties, &layout);
             for &i in order.iter().chain(order.iter()) {
                 let name = &properties[i].name;
                 let expected = sequential_walk(&record, &properties, name);
@@ -479,7 +466,7 @@ fn truncated_payloads_match_sequential_walk() {
         for len in 0..=full.len() {
             let record = record(&full[..len], pointer_size);
             for order in access_orders(properties.len()).iter().take(16) {
-                let parser = with_layout(&record, &properties, &layout);
+                let parser = Parser::with_layout(&record, &properties, &layout);
                 for &i in order {
                     let name = &properties[i].name;
                     let expected = sequential_walk(&record, &properties, name);
@@ -502,7 +489,7 @@ fn unknown_names_are_not_found_without_disturbing_later_reads() {
     let payload = file_create_payload(8);
     for len in [payload.len(), 3] {
         let record = record(&payload[..len], 8);
-        let parser = with_layout(&record, &properties, &layout);
+        let parser = Parser::with_layout(&record, &properties, &layout);
         assert!(matches!(
             parser.try_parse::<u32>("NoSuchProperty"),
             Err(ParserError::NotFound)
@@ -548,7 +535,7 @@ fn duplicate_names_resolve_to_the_first_property_whatever_the_access_order() {
     let layout = EventLayout::new(&properties);
     let record = record(&payload, 8);
     for _ in 0..3 {
-        let parser = with_layout(&record, &properties, &layout);
+        let parser = Parser::with_layout(&record, &properties, &layout);
         assert_eq!(parser.try_parse::<u32>("B").unwrap(), 3);
         assert_eq!(parser.try_parse::<u32>("Dup").unwrap(), 2);
         assert_eq!(parser.try_parse::<u32>("A").unwrap(), 1);
@@ -573,7 +560,7 @@ fn many_properties_after_a_payload_dependent_one() {
     let record = record(&payload, 8);
     let last = properties.len() - 3;
 
-    let parser = with_layout(&record, &properties, &layout);
+    let parser = Parser::with_layout(&record, &properties, &layout);
     assert_eq!(
         parser.try_parse::<u32>(&format!("P{last}")).unwrap(),
         100 + last as u32
@@ -584,7 +571,7 @@ fn many_properties_after_a_payload_dependent_one() {
     assert_eq!(parser.try_parse::<u32>("Id").unwrap(), 9);
 
     for order in access_orders(properties.len()).iter().take(24) {
-        let parser = with_layout(&record, &properties, &layout);
+        let parser = Parser::with_layout(&record, &properties, &layout);
         for &i in order {
             let name = &properties[i].name;
             assert_eq!(
@@ -600,7 +587,7 @@ fn layout_of_schema_without_properties() {
     let layout = EventLayout::new(&[]);
     let payload = [0u8; 4];
     let record = record(&payload, 8);
-    let parser = with_layout(&record, &[], &layout);
+    let parser = Parser::with_layout(&record, &[], &layout);
     assert!(matches!(
         parser.try_parse::<u32>("Anything"),
         Err(ParserError::NotFound)
@@ -630,7 +617,7 @@ fn concurrent_parsers_sharing_a_layout_return_correct_values() {
                 let orders = access_orders(properties.len());
                 for n in 0..2000 {
                     let order = &orders[(n * (t + 1)) % orders.len()];
-                    let parser = with_layout(&record, properties, layout);
+                    let parser = Parser::with_layout(&record, properties, layout);
                     for &i in order {
                         let name = &properties[i].name;
                         assert_eq!(

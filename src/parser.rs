@@ -198,15 +198,14 @@ impl<'schema, 'record> Parser<'schema, 'record> {
         }
     }
 
-    /// A parser for `properties` without a [`Schema`], for tests.
+    /// A parser for `properties` without a [`Schema`], for tests. `layout` must be built from
+    /// `properties`.
     #[cfg(test)]
-    pub(crate) fn from_properties(
+    pub(crate) fn with_layout(
         event_record: &'record EventRecord,
         properties: &'schema [Property],
+        layout: &'schema EventLayout,
     ) -> Self {
-        // A schema owns its layout for as long as its parsers can exist. Tests have no schema,
-        // so the layout is leaked instead.
-        let layout = Box::leak(Box::new(EventLayout::new(properties)));
         Parser {
             record: event_record,
             properties,
@@ -920,7 +919,8 @@ mod tests {
                 length: PropertyLength::Length(data.len() as u16),
             },
         };
-        let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
+        let layout = EventLayout::new(std::slice::from_ref(&property));
+        let parser = Parser::with_layout(&record, std::slice::from_ref(&property), &layout);
         parser.try_parse::<String>("Sid")
     }
 
@@ -990,7 +990,8 @@ mod tests {
                 length: PropertyLength::Length(data.len() as u16),
             },
         };
-        let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
+        let layout = EventLayout::new(std::slice::from_ref(&property));
+        let parser = Parser::with_layout(&record, std::slice::from_ref(&property), &layout);
 
         check(&parser);
     }
@@ -1050,7 +1051,8 @@ mod tests {
                 length: PropertyLength::Length(data.len() as u16),
             },
         };
-        let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
+        let layout = EventLayout::new(std::slice::from_ref(&property));
+        let parser = Parser::with_layout(&record, std::slice::from_ref(&property), &layout);
         parser.try_parse::<String>("Str")
     }
 
@@ -1110,73 +1112,91 @@ mod tests {
         assert_eq!(parse_counted_string_property(&data).unwrap(), "ab");
     }
 
-    #[test]
-    fn property_cache_recovers_poisoned_lock() {
-        let data = 7u32.to_le_bytes();
-        let record = EventRecord(EVENT_RECORD {
-            UserData: data.as_ptr() as *mut _,
-            UserDataLength: data.len() as u16,
-            ..Default::default()
-        });
-        let property = Property {
-            name: "Value".to_owned(),
+    /// A zero-length UnicodeString, so every property after it is located by the walk under
+    /// the cache lock rather than from the layout's fixed offsets.
+    fn leading_name_property() -> Property {
+        Property {
+            name: "Name".to_owned(),
+            flags: Default::default(),
+            raw_types: None,
+            info: PropertyInfo::Value {
+                in_type: TdhInType::InTypeUnicodeString,
+                out_type: TdhOutType::default(),
+                length: PropertyLength::Length(0),
+            },
+        }
+    }
+
+    fn u32_property(name: &str) -> Property {
+        Property {
+            name: name.to_owned(),
             flags: Default::default(),
             raw_types: None,
             info: PropertyInfo::Value {
                 in_type: TdhInType::InTypeUInt32,
                 out_type: TdhOutType::default(),
-                length: PropertyLength::Length(data.len() as u16),
+                length: PropertyLength::Length(4),
             },
-        };
-        let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
+        }
+    }
 
+    fn poison(parser: &Parser) {
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let _guard = parser.cache.lock().unwrap();
             panic!("poison the property cache lock");
         }));
         assert!(parser.cache.is_poisoned());
-
-        assert_eq!(parser.try_parse::<u32>("Value").unwrap(), 7);
     }
 
     #[test]
-    fn populated_property_cache_recovers_poisoned_lock() {
-        let data: Vec<u8> = [11u32, 22, 33]
-            .iter()
-            .flat_map(|v| v.to_le_bytes())
-            .collect();
+    fn property_cache_recovers_poisoned_lock() {
+        let mut data: Vec<u8> = "ab\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        data.extend_from_slice(&7u32.to_le_bytes());
         let record = EventRecord(EVENT_RECORD {
             UserData: data.as_ptr() as *mut _,
             UserDataLength: data.len() as u16,
             ..Default::default()
         });
-        let properties: Vec<Property> = ["First", "Second", "Third"]
-            .iter()
-            .map(|name| Property {
-                name: (*name).to_owned(),
-                flags: Default::default(),
-                raw_types: None,
-                info: PropertyInfo::Value {
-                    in_type: TdhInType::InTypeUInt32,
-                    out_type: TdhOutType::default(),
-                    length: PropertyLength::Length(4),
-                },
-            })
-            .collect();
-        let parser = Parser::from_properties(&record, &properties);
+        let properties = [leading_name_property(), u32_property("Value")];
+        let layout = EventLayout::new(&properties);
+        assert_eq!(layout.first_dynamic(8), 0);
+        let parser = Parser::with_layout(&record, &properties, &layout);
 
+        poison(&parser);
+
+        assert_eq!(parser.try_parse::<u32>("Value").unwrap(), 7);
+        assert_eq!(parser.try_parse::<String>("Name").unwrap(), "ab");
+    }
+
+    #[test]
+    fn populated_property_cache_recovers_poisoned_lock() {
+        let mut data: Vec<u8> = "ab\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        data.extend([11u32, 22, 33].iter().flat_map(|v| v.to_le_bytes()));
+        let record = EventRecord(EVENT_RECORD {
+            UserData: data.as_ptr() as *mut _,
+            UserDataLength: data.len() as u16,
+            ..Default::default()
+        });
+        let properties = [
+            leading_name_property(),
+            u32_property("First"),
+            u32_property("Second"),
+            u32_property("Third"),
+        ];
+        let layout = EventLayout::new(&properties);
+        assert_eq!(layout.first_dynamic(8), 0);
+        let parser = Parser::with_layout(&record, &properties, &layout);
+
+        // Walks "Name" and "First", and caches where they end.
         assert_eq!(parser.try_parse::<u32>("First").unwrap(), 11);
 
-        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _guard = parser.cache.lock().unwrap();
-            panic!("poison the property cache lock");
-        }));
-        assert!(parser.cache.is_poisoned());
+        poison(&parser);
 
-        // "Third" is parsed from the recovered offset, past the uncached "Second".
+        // "Third" is walked from the cached end of "First", past the uncached "Second".
         assert_eq!(parser.try_parse::<u32>("Third").unwrap(), 33);
         assert_eq!(parser.try_parse::<u32>("Second").unwrap(), 22);
         assert_eq!(parser.try_parse::<u32>("First").unwrap(), 11);
+        assert_eq!(parser.try_parse::<String>("Name").unwrap(), "ab");
     }
 }
 
@@ -1185,11 +1205,18 @@ mod tests {
 mod reversed_ansi_out_type_tests;
 
 #[cfg(all(test, feature = "serde"))]
+pub(crate) fn layout_for_test_property(property: &Property) -> EventLayout {
+    EventLayout::new(std::slice::from_ref(property))
+}
+
+/// `layout` must come from [`layout_for_test_property`] for the same property.
+#[cfg(all(test, feature = "serde"))]
 pub(crate) fn parser_for_test_property<'schema, 'record>(
     record: &'record EventRecord,
     property: &'schema Property,
+    layout: &'schema EventLayout,
 ) -> Parser<'schema, 'record> {
-    Parser::from_properties(record, std::slice::from_ref(property))
+    Parser::with_layout(record, std::slice::from_ref(property), layout)
 }
 
 #[cfg(test)]

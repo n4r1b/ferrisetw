@@ -1,4 +1,4 @@
-use super::{Parser, ParserError, ParserResult};
+use super::{EventLayout, Parser, ParserError, ParserResult};
 use crate::native::tdh_types::{Property, TdhOutType};
 use crate::EventRecord;
 use std::convert::TryFrom;
@@ -46,7 +46,8 @@ fn parse(out_type: u16, bytes: &[u8]) -> ParserResult<String> {
         UserDataLength: length,
         ..Default::default()
     });
-    let parser = Parser::from_properties(&record, std::slice::from_ref(&property));
+    let layout = EventLayout::new(std::slice::from_ref(&property));
+    let parser = Parser::with_layout(&record, std::slice::from_ref(&property), &layout);
     parser.try_parse("Str")
 }
 

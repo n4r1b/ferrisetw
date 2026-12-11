@@ -35,7 +35,8 @@ fn fixed_single_element_array_is_read_as_an_array_without_shifting_tail() {
         UserDataLength: 8,
         ..Default::default()
     });
-    let parser = Parser::from_properties(&record, &properties);
+    let layout = EventLayout::new(&properties);
+    let parser = Parser::with_layout(&record, &properties, &layout);
     assert_eq!(parser.try_parse::<&[u32]>("Values").unwrap(), &[11]);
     assert_eq!(parser.try_parse::<u32>("Tail").unwrap(), 77);
 }
