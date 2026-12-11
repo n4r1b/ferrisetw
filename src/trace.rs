@@ -80,11 +80,11 @@ impl From<crate::native::EvntraceNativeError> for TraceError {
 
 type TraceResult<T> = Result<T, TraceError>;
 
-/// Identifies a callback registration within a real-time trace.
+/// Identifies a callback registration within a trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CallbackSource {
-    /// A callback added directly to the trace.
+    /// A callback added directly to the trace, including the first FileTrace callback.
     Trace {
         /// Zero-based index among the trace's callbacks.
         callback_index: usize,
@@ -100,7 +100,7 @@ pub enum CallbackSource {
     },
 }
 
-/// An unwinding panic that caused a real-time callback to be disabled.
+/// An unwinding panic that caused a callback to be disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CallbackFailure {
@@ -352,7 +352,7 @@ pub struct TraceBuilder<T: RealTimeTraceTrait> {
 
 pub struct FileTraceBuilder {
     etl_file_path: PathBuf,
-    callback: crate::EtwCallback,
+    callback_data: CallbackDataFromFile,
 }
 
 impl UserTrace {
@@ -924,12 +924,40 @@ impl FileTrace {
     {
         FileTraceBuilder {
             etl_file_path: path,
-            callback: Box::new(callback),
+            callback_data: CallbackDataFromFile::new(Box::new(callback)),
         }
+    }
+
+    /// Drains the recorded failures from callbacks disabled by panic isolation.
+    ///
+    /// Each disabled callback is reported once. Draining the failures or processing the same
+    /// handle again does not re-enable a callback. The callback passed to [`Self::new`] has index 0.
+    pub fn take_callback_failures(&self) -> Vec<CallbackFailure> {
+        self.callback_data.take_callback_failures()
     }
 }
 
 impl FileTraceBuilder {
+    /// Adds another callback after those already registered on this file trace.
+    pub fn add_callback<F>(mut self, callback: F) -> Self
+    where
+        F: FnMut(&EventRecord, &SchemaLocator) + Send + Sync + 'static,
+    {
+        self.callback_data.add_callback(Box::new(callback));
+        self
+    }
+
+    /// Disables a callback after its first unwinding panic and continues with the remaining
+    /// callbacks on the same event and later events.
+    ///
+    /// Use [`FileTrace::take_callback_failures`] to retrieve the failures. Isolation cannot
+    /// recover from `panic = "abort"` or undo changes the callback made before it panicked.
+    /// By default, an unwinding callback panic retains the existing process-exit behavior.
+    pub fn isolate_callback_panics(mut self) -> Self {
+        self.callback_data.isolate_callback_panics = true;
+        self
+    }
+
     /// Build the `FileTrace` and start the trace session
     ///
     /// See the documentation for [`TraceBuilder::start`] for more information.
@@ -937,8 +965,7 @@ impl FileTraceBuilder {
         // Prepare a wide version of the source ETL file path
         let wide_etl_file_path = U16CString::from_os_str_truncate(self.etl_file_path.as_os_str());
 
-        let from_file_cb = CallbackDataFromFile::new(self.callback);
-        let callback_data = Box::new(Arc::new(CallbackData::FromFile(from_file_cb)));
+        let callback_data = Box::new(Arc::new(CallbackData::FromFile(self.callback_data)));
         let trace_handle = open_trace(
             SubscriptionSource::FromFile(wide_etl_file_path),
             &callback_data,
