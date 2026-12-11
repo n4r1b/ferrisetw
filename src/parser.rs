@@ -1204,21 +1204,6 @@ mod tests {
 #[path = "parser/reversed_ansi_out_type_tests.rs"]
 mod reversed_ansi_out_type_tests;
 
-#[cfg(all(test, feature = "serde"))]
-pub(crate) fn layout_for_test_property(property: &Property) -> EventLayout {
-    EventLayout::new(std::slice::from_ref(property))
-}
-
-/// `layout` must come from [`layout_for_test_property`] for the same property.
-#[cfg(all(test, feature = "serde"))]
-pub(crate) fn parser_for_test_property<'schema, 'record>(
-    record: &'record EventRecord,
-    property: &'schema Property,
-    layout: &'schema EventLayout,
-) -> Parser<'schema, 'record> {
-    Parser::with_layout(record, std::slice::from_ref(property), layout)
-}
-
 #[cfg(test)]
 #[path = "parser/afd_probe.rs"]
 mod afd_probe;

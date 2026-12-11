@@ -498,7 +498,8 @@ impl PropSerable for Property {
 mod tests {
     use super::{PropSer, PropSerable};
     use crate::native::tdh_types::{Property, TdhOutType};
-    use crate::parser::{layout_for_test_property, parser_for_test_property};
+    use crate::parser::layout::EventLayout;
+    use crate::parser::Parser;
     use crate::EventRecord;
     use serde::ser::{SerializeMap, Serializer};
     use std::convert::TryFrom;
@@ -582,8 +583,9 @@ mod tests {
             UserDataLength: length,
             ..Default::default()
         });
-        let layout = layout_for_test_property(&property);
-        let parser = parser_for_test_property(&record, &property, &layout);
+        let properties = std::slice::from_ref(&property);
+        let layout = EventLayout::new(properties);
+        let parser = Parser::with_layout(&record, properties, &layout);
         let PropSer(handler) = property.get_parser().unwrap();
         let mut map = serde_json::value::Serializer
             .serialize_map(Some(1))
