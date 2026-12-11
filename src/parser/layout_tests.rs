@@ -2,10 +2,12 @@
 //!
 //! Most of these are differential: the parser must return exactly what [`sequential_walk`]
 //! returns. That resolves a name by scanning from the first property and locates it by walking
-//! the payload in order from the start, sizing each property with
-//! [`Parser::find_property_size`]. It shares no code with the layout or the parser's per-event
-//! walk, so a bug in either shows up as a difference. [`values_match_hand_decoded_payload`]
-//! checks the values themselves.
+//! the payload in order from the start, sizing each property with its own [`reference_size`].
+//! It calls no parser or layout code, so a bug in either shows up as a difference.
+//!
+//! The reference and the layout could still share a misreading of the TDH size rules, so
+//! [`fixed_sizes_match_hand_computed_values`], [`fixed_offsets_match_hand_computed_values`] and
+//! [`values_match_hand_decoded_payload`] check sizes, offsets and values against constants.
 
 use super::layout::EventLayout;
 use super::*;
@@ -64,6 +66,59 @@ fn with_layout<'s, 'r>(
     }
 }
 
+/// Size of `property` at the start of `remaining`, worked out from the TDH rules directly
+/// rather than with [`layout::fixed_property_size`] or [`Parser::find_property_size`].
+///
+/// It covers only the property shapes these tests build, and panics on any other.
+fn reference_size(property: &Property, remaining: &[u8], pointer_size: usize) -> usize {
+    match property.info {
+        PropertyInfo::Value {
+            in_type: TdhInType::InTypePointer,
+            ..
+        } => pointer_size,
+        PropertyInfo::Value {
+            in_type: TdhInType::InTypeUnicodeString,
+            length: PropertyLength::Length(0),
+            ..
+        } => {
+            // Up to and including the UTF-16 terminator, or every whole code unit left.
+            let units = remaining.len() / 2;
+            (0..units)
+                .find(|&i| remaining[2 * i] == 0 && remaining[2 * i + 1] == 0)
+                .map_or(2 * units, |i| 2 * i + 2)
+        }
+        PropertyInfo::Value {
+            in_type: TdhInType::InTypeAnsiString,
+            length: PropertyLength::Length(0),
+            ..
+        } => remaining
+            .iter()
+            .position(|&b| b == 0)
+            .map_or(remaining.len(), |i| i + 1),
+        PropertyInfo::Value {
+            length: PropertyLength::Length(length),
+            ..
+        } if length > 0 => usize::from(length),
+        PropertyInfo::Array {
+            in_type,
+            length: PropertyLength::Length(length),
+            count: PropertyCount::Count(count),
+            ..
+        } if in_type == TdhInType::InTypePointer || length > 0 => {
+            let element = if in_type == TdhInType::InTypePointer {
+                pointer_size
+            } else {
+                usize::from(length)
+            };
+            element * usize::from(count)
+        }
+        _ => panic!(
+            "the reference doesn't model property {:?}; extend it before using it in a test",
+            property.name
+        ),
+    }
+}
+
 /// The reference implementation: the raw bytes of the first property called `name`, found by
 /// walking the payload in order from the start, or the error, in the same form as [`read`].
 fn sequential_walk(
@@ -75,15 +130,11 @@ fn sequential_walk(
         .iter()
         .position(|p| p.name == name)
         .ok_or_else(|| format!("{:?}", ParserError::NotFound))?;
-    // Only used for `find_property_size`, which doesn't look at the layout.
-    let no_layout = EventLayout::new(&[]);
-    let sizer = with_layout(record, properties, &no_layout);
+    let pointer_size = record.pointer_size();
 
     let mut remaining = record.user_buffer();
     for property in &properties[..=index] {
-        let size = sizer
-            .find_property_size(property, remaining)
-            .map_err(|e| format!("{e:?}"))?;
+        let size = reference_size(property, remaining, pointer_size);
         if size > remaining.len() {
             return Err(format!(
                 "{:?}",
@@ -212,6 +263,189 @@ fn values_match_hand_decoded_payload() {
             for name in order.iter().chain(order.iter()) {
                 check(&parser, name, pointer_size);
             }
+        }
+    }
+}
+
+fn with_info(name: &str, info: PropertyInfo) -> Property {
+    Property {
+        name: name.to_owned(),
+        flags: Default::default(),
+        raw_types: None,
+        info,
+    }
+}
+
+#[test]
+fn fixed_sizes_match_hand_computed_values() {
+    let indexed_length = with_info(
+        "IndexedLength",
+        PropertyInfo::Value {
+            in_type: TdhInType::InTypeBinary,
+            out_type: TdhOutType::default(),
+            length: PropertyLength::Index(0),
+        },
+    );
+    let indexed_count = with_info(
+        "IndexedCount",
+        PropertyInfo::Array {
+            in_type: TdhInType::InTypeUInt32,
+            out_type: TdhOutType::default(),
+            length: PropertyLength::Length(4),
+            count: PropertyCount::Index(0),
+        },
+    );
+    let indexed_element_length = with_info(
+        "IndexedElementLength",
+        PropertyInfo::Array {
+            in_type: TdhInType::InTypeBinary,
+            out_type: TdhOutType::default(),
+            length: PropertyLength::Index(0),
+            count: PropertyCount::Count(3),
+        },
+    );
+    let pointer_array_with_indexed_count = with_info(
+        "PointerArrayWithIndexedCount",
+        PropertyInfo::Array {
+            in_type: TdhInType::InTypePointer,
+            out_type: TdhOutType::default(),
+            length: PropertyLength::Length(0),
+            count: PropertyCount::Index(0),
+        },
+    );
+
+    // (property, size for 8-byte pointers, size for 4-byte pointers)
+    let cases = [
+        (
+            value("Pointer", TdhInType::InTypePointer, 0),
+            Some(8),
+            Some(4),
+        ),
+        // A pointer's size comes from the header flags, whatever length the schema gives.
+        (
+            value("PointerWithLength", TdhInType::InTypePointer, 2),
+            Some(8),
+            Some(4),
+        ),
+        (value("U8", TdhInType::InTypeUInt8, 1), Some(1), Some(1)),
+        (value("U16", TdhInType::InTypeUInt16, 2), Some(2), Some(2)),
+        (value("U32", TdhInType::InTypeUInt32, 4), Some(4), Some(4)),
+        (value("U64", TdhInType::InTypeUInt64, 8), Some(8), Some(8)),
+        (value("Guid", TdhInType::InTypeGuid, 16), Some(16), Some(16)),
+        (
+            value("Binary", TdhInType::InTypeBinary, 6),
+            Some(6),
+            Some(6),
+        ),
+        (value("ZeroLength", TdhInType::InTypeUInt32, 0), None, None),
+        (
+            value("Unicode", TdhInType::InTypeUnicodeString, 0),
+            None,
+            None,
+        ),
+        (value("Ansi", TdhInType::InTypeAnsiString, 0), None, None),
+        (value("Sid", TdhInType::InTypeSid, 0), None, None),
+        (indexed_length, None, None),
+        (
+            array("U16Array", TdhInType::InTypeUInt16, 2, 3),
+            Some(6),
+            Some(6),
+        ),
+        (
+            array("U64Array", TdhInType::InTypeUInt64, 8, 2),
+            Some(16),
+            Some(16),
+        ),
+        (
+            array("EmptyArray", TdhInType::InTypeUInt32, 4, 0),
+            Some(0),
+            Some(0),
+        ),
+        (
+            array("PointerArray", TdhInType::InTypePointer, 0, 3),
+            Some(24),
+            Some(12),
+        ),
+        (
+            array("ZeroLengthArray", TdhInType::InTypeUInt32, 0, 3),
+            None,
+            None,
+        ),
+        (indexed_count, None, None),
+        (indexed_element_length, None, None),
+        (pointer_array_with_indexed_count, None, None),
+    ];
+    for (property, size_8, size_4) in &cases {
+        assert_eq!(
+            layout::fixed_property_size(property, 8),
+            *size_8,
+            "{} with 8-byte pointers",
+            property.name
+        );
+        assert_eq!(
+            layout::fixed_property_size(property, 4),
+            *size_4,
+            "{} with 4-byte pointers",
+            property.name
+        );
+    }
+}
+
+#[test]
+fn fixed_offsets_match_hand_computed_values() {
+    let properties = vec![
+        value("Pointer", TdhInType::InTypePointer, 0),
+        value("U16", TdhInType::InTypeUInt16, 2),
+        array("PointerArray", TdhInType::InTypePointer, 0, 3),
+        array("U32Array", TdhInType::InTypeUInt32, 4, 2),
+        value("U8", TdhInType::InTypeUInt8, 1),
+        value("U64", TdhInType::InTypeUInt64, 8),
+        value("Name", TdhInType::InTypeUnicodeString, 0),
+        value("After", TdhInType::InTypeUInt32, 4),
+    ];
+    // Start offsets, worked out by hand, of everything up to and including "Name".
+    let expected_8 = [0, 8, 10, 34, 42, 43, 51];
+    let expected_4 = [0, 4, 6, 18, 26, 27, 35];
+
+    let layout = EventLayout::new(&properties);
+    for (pointer_size, expected) in [(8, expected_8), (4, expected_4)] {
+        assert_eq!(
+            layout.first_dynamic(pointer_size),
+            6,
+            "{pointer_size}-byte pointers"
+        );
+        for (index, offset) in expected.iter().enumerate() {
+            assert_eq!(
+                layout.fixed_offset(index, pointer_size),
+                *offset,
+                "{} with {pointer_size}-byte pointers",
+                properties[index].name
+            );
+        }
+
+        // Every byte of the payload is its own offset, so each read shows where it started.
+        let name = wide("n");
+        let mut payload: Vec<u8> = (0..expected[6] as u8).collect();
+        payload.extend_from_slice(&name);
+        payload.extend_from_slice(&[0xA0, 0xA1, 0xA2, 0xA3]);
+        let record = record(&payload, pointer_size);
+        let parser = with_layout(&record, &properties, &layout);
+        // Read the last property first, then the rest, so the walk starts from the layout.
+        let mut reads = vec![("After", expected[6] + name.len(), 4)];
+        for index in 0..6 {
+            reads.push((
+                properties[index].name.as_str(),
+                expected[index],
+                expected[index + 1] - expected[index],
+            ));
+        }
+        reads.push(("Name", expected[6], name.len()));
+        for (name, start, size) in reads {
+            assert_eq!(
+                read(&parser, name),
+                Ok(payload[start..start + size].to_vec()),
+                "{name} with {pointer_size}-byte pointers"
+            );
         }
     }
 }
