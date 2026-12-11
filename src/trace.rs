@@ -175,6 +175,11 @@ pub trait TraceTrait: private::PrivateTraceTrait + Sized {
     // This utility function should be implemented for every trace
     fn events_handled(&self) -> usize;
 
+    /// Closes the consumer and stops the real-time session if this trace created it.
+    ///
+    /// Returns `true` if ETW reported pending callbacks. They can still run until
+    /// the processing thread returns. An existing session opened for observation
+    /// keeps running when this consumer closes.
     fn close(self) -> TraceResult<bool>;
 
     // The following are default implementations, that work on both user and kernel traces
@@ -221,8 +226,8 @@ impl TraceTrait for UserTrace {
         self.callback_data.events_handled()
     }
 
-    fn close(self) -> TraceResult<bool> {
-        close_trace(self.trace_handle, &self.callback_data).map_err(TraceError::EtwNativeError)
+    fn close(mut self) -> TraceResult<bool> {
+        self.close_and_stop()
     }
 }
 
@@ -245,8 +250,8 @@ impl TraceTrait for KernelTrace {
         self.callback_data.events_handled()
     }
 
-    fn close(self) -> TraceResult<bool> {
-        close_trace(self.trace_handle, &self.callback_data).map_err(TraceError::EtwNativeError)
+    fn close(mut self) -> TraceResult<bool> {
+        self.close_and_stop()
     }
 }
 
@@ -273,8 +278,8 @@ impl TraceTrait for FileTrace {
         self.callback_data.events_handled()
     }
 
-    fn close(self) -> TraceResult<bool> {
-        close_trace(self.trace_handle, &self.callback_data).map_err(TraceError::EtwNativeError)
+    fn close(mut self) -> TraceResult<bool> {
+        self.close_and_stop()
     }
 }
 
@@ -481,9 +486,11 @@ mod private {
     }
 
     pub trait PrivateTraceTrait {
-        // This function aims at de-deduplicating code called by `impl Drop` and `Trace::stop`.
-        // It is basically [`Self::stop`], without consuming self (because the `impl Drop` only has a `&mut self`, not a `self`)
-        fn non_consuming_stop(&mut self) -> TraceResult<()>;
+        fn close_and_stop(&mut self) -> TraceResult<bool>;
+
+        fn non_consuming_stop(&mut self) -> TraceResult<()> {
+            self.close_and_stop().map(|_| ())
+        }
     }
 }
 
@@ -513,14 +520,13 @@ impl private::PrivateRealTimeTraceTrait for UserTrace {
 }
 
 impl private::PrivateTraceTrait for UserTrace {
-    fn non_consuming_stop(&mut self) -> TraceResult<()> {
-        close_trace(self.trace_handle, &self.callback_data)?;
-        control_trace(
+    fn close_and_stop(&mut self) -> TraceResult<bool> {
+        close_real_time_trace(
+            &mut self.trace_handle,
+            &self.callback_data,
+            &mut self.control_handle,
             &mut self.properties,
-            self.control_handle,
-            Etw::EVENT_TRACE_CONTROL_STOP,
-        )?;
-        Ok(())
+        )
     }
 }
 
@@ -555,22 +561,51 @@ impl private::PrivateRealTimeTraceTrait for KernelTrace {
 }
 
 impl private::PrivateTraceTrait for KernelTrace {
-    fn non_consuming_stop(&mut self) -> TraceResult<()> {
-        close_trace(self.trace_handle, &self.callback_data)?;
-        control_trace(
+    fn close_and_stop(&mut self) -> TraceResult<bool> {
+        close_real_time_trace(
+            &mut self.trace_handle,
+            &self.callback_data,
+            &mut self.control_handle,
             &mut self.properties,
-            self.control_handle,
-            Etw::EVENT_TRACE_CONTROL_STOP,
-        )?;
-        Ok(())
+        )
     }
 }
 
 impl private::PrivateTraceTrait for FileTrace {
-    fn non_consuming_stop(&mut self) -> TraceResult<()> {
-        close_trace(self.trace_handle, &self.callback_data)?;
-        Ok(())
+    fn close_and_stop(&mut self) -> TraceResult<bool> {
+        close_consumer(&mut self.trace_handle, &self.callback_data)
     }
+}
+
+// Keep the raw handle fields for TraceTrait::trace_handle. Mark each completed operation so
+// Drop skips it, even if the second operation failed and still needs cleanup.
+#[allow(clippy::borrowed_box)]
+fn close_consumer(
+    trace_handle: &mut TraceHandle,
+    callback_data: &Box<Arc<CallbackData>>,
+) -> TraceResult<bool> {
+    if trace_handle.Value == u64::MAX {
+        return Ok(false);
+    }
+    let pending = close_trace(*trace_handle, callback_data)?;
+    trace_handle.Value = u64::MAX;
+    Ok(pending)
+}
+
+#[allow(clippy::borrowed_box)]
+fn close_real_time_trace(
+    trace_handle: &mut TraceHandle,
+    callback_data: &Box<Arc<CallbackData>>,
+    control_handle: &mut ControlHandle,
+    properties: &mut EventTraceProperties,
+) -> TraceResult<bool> {
+    let pending = close_consumer(trace_handle, callback_data)?;
+    // open_existing has no controller. Closing that consumer must leave its session alone.
+    if control_handle.Value != 0 {
+        control_trace(properties, *control_handle, Etw::EVENT_TRACE_CONTROL_STOP)?;
+        control_handle.Value = 0;
+    }
+    Ok(pending)
 }
 
 impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
@@ -891,11 +926,6 @@ impl FileTrace {
             etl_file_path: path,
             callback: Box::new(callback),
         }
-    }
-
-    fn non_consuming_stop(&mut self) -> TraceResult<()> {
-        close_trace(self.trace_handle, &self.callback_data)?;
-        Ok(())
     }
 }
 
