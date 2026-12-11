@@ -15,6 +15,37 @@ use crate::EtwCallback;
 pub(crate) type PanicPayload = Box<dyn Any + Send + 'static>;
 type PendingFailure = (CallbackFailure, PanicPayload);
 
+#[derive(Default)]
+struct CallbackFailures(Mutex<Vec<CallbackFailure>>);
+
+impl CallbackFailures {
+    fn report(&self, pending: impl IntoIterator<Item = PendingFailure>) {
+        for (failure, payload) in pending {
+            self.0
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(failure);
+            // A custom panic payload can itself panic when dropped. Deal with it after
+            // delivering the event to the other callbacks and releasing all library locks.
+            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
+                std::mem::forget(payload);
+            }
+        }
+    }
+
+    fn take(&self) -> Vec<CallbackFailure> {
+        std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+fn callback_failure(record: &EventRecord, source: CallbackSource) -> CallbackFailure {
+    CallbackFailure {
+        source,
+        event_provider_guid: record.provider_id(),
+        event_id: record.event_id(),
+    }
+}
+
 pub(crate) struct CallbackSlot {
     callback: EtwCallback,
     disabled: bool,
@@ -53,6 +84,24 @@ pub(crate) fn invoke_callbacks(
     failures
 }
 
+fn invoke_trace_callbacks<'event>(
+    callbacks: &RwLock<Vec<CallbackSlot>>,
+    record: &'event EventRecord,
+    locator: &SchemaLocator,
+    isolate_panics: bool,
+) -> impl Iterator<Item = PendingFailure> + 'event {
+    let failures = callbacks.write().map_or_else(
+        |_| Vec::new(),
+        |mut callbacks| invoke_callbacks(&mut callbacks, record, locator, isolate_panics),
+    );
+    failures.into_iter().map(move |(callback_index, payload)| {
+        (
+            callback_failure(record, CallbackSource::Trace { callback_index }),
+            payload,
+        )
+    })
+}
+
 /// Data used by callbacks when the trace is running
 // NOTE: this structure is accessed in an unsafe block in a separate thread (see the `trace_callback_thunk` function)
 //       Thus, this struct must not be mutated (outside of interior mutability and/or using Mutex and other synchronization mechanisms) when the associated trace is running.
@@ -70,7 +119,7 @@ pub struct RealTimeCallbackData {
     providers: Vec<Provider>,
     callbacks: RwLock<Vec<CallbackSlot>>,
     pub(crate) isolate_callback_panics: bool,
-    failures: Mutex<Vec<CallbackFailure>>,
+    failures: CallbackFailures,
     trace_kind: TraceKind,
 }
 
@@ -78,8 +127,9 @@ pub struct CallbackDataFromFile {
     /// Represents how many events have been handled so far
     events_handled: AtomicUsize,
     schema_locator: SchemaLocator,
-    /// This trace is reading from an ETL file, and has a single callback
-    callback: RwLock<EtwCallback>,
+    callbacks: RwLock<Vec<CallbackSlot>>,
+    pub(crate) isolate_callback_panics: bool,
+    failures: CallbackFailures,
 }
 
 impl CallbackData {
@@ -100,7 +150,7 @@ impl CallbackData {
     pub fn take_callback_failures(&self) -> Vec<CallbackFailure> {
         match self {
             Self::RealTime(data) => data.take_callback_failures(),
-            Self::FromFile(_) => Vec::new(),
+            Self::FromFile(data) => data.failures.take(),
         }
     }
 }
@@ -134,7 +184,7 @@ impl RealTimeCallbackData {
             providers: Vec::new(),
             callbacks: RwLock::new(Vec::new()),
             isolate_callback_panics: false,
-            failures: Mutex::new(Vec::new()),
+            failures: CallbackFailures::default(),
             trace_kind,
         }
     }
@@ -164,16 +214,11 @@ impl RealTimeCallbackData {
 
     pub fn on_event(&self, record: &EventRecord) {
         self.events_handled.fetch_add(1, Ordering::Relaxed);
-        let trace_failures = self.callbacks.write().map_or_else(
-            |_| Vec::new(),
-            |mut callbacks| {
-                invoke_callbacks(
-                    &mut callbacks,
-                    record,
-                    &self.schema_locator,
-                    self.isolate_callback_panics,
-                )
-            },
+        let trace_failures = invoke_trace_callbacks(
+            &self.callbacks,
+            record,
+            &self.schema_locator,
+            self.isolate_callback_panics,
         );
         let provider_failures = self.dispatch(record, |record| {
             self.schema_locator
@@ -181,39 +226,12 @@ impl RealTimeCallbackData {
                 .ok()
                 .map(|schema| schema.provider_guid())
         });
-        let pending = trace_failures
-            .into_iter()
-            .map(|(callback_index, payload)| {
-                (
-                    Self::failure(record, CallbackSource::Trace { callback_index }),
-                    payload,
-                )
-            })
-            .chain(provider_failures);
-
-        for (failure, payload) in pending {
-            self.failures
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .push(failure);
-            // A custom panic payload can itself panic when dropped. Deal with it after
-            // delivering the event to the other callbacks and releasing all library locks.
-            if let Err(payload) = catch_unwind(AssertUnwindSafe(|| drop(payload))) {
-                std::mem::forget(payload);
-            }
-        }
+        self.failures
+            .report(trace_failures.chain(provider_failures));
     }
 
     fn take_callback_failures(&self) -> Vec<CallbackFailure> {
-        std::mem::take(&mut *self.failures.lock().unwrap_or_else(PoisonError::into_inner))
-    }
-
-    fn failure(record: &EventRecord, source: CallbackSource) -> CallbackFailure {
-        CallbackFailure {
-            source,
-            event_provider_guid: record.provider_id(),
-            event_id: record.event_id(),
-        }
+        self.failures.take()
     }
 
     /// Invokes every provider registered for this event.
@@ -246,7 +264,7 @@ impl RealTimeCallbackData {
                                 provider_guid: prov.guid(),
                                 callback_index,
                             };
-                            (Self::failure(record, source), payload)
+                            (callback_failure(record, source), payload)
                         }),
                 );
             }
@@ -260,7 +278,15 @@ impl CallbackDataFromFile {
         Self {
             events_handled: AtomicUsize::new(0),
             schema_locator: SchemaLocator::new(),
-            callback: RwLock::new(callback),
+            callbacks: RwLock::new(vec![CallbackSlot::new(callback)]),
+            isolate_callback_panics: false,
+            failures: CallbackFailures::default(),
+        }
+    }
+
+    pub fn add_callback(&mut self, callback: EtwCallback) {
+        if let Ok(callbacks) = self.callbacks.get_mut() {
+            callbacks.push(CallbackSlot::new(callback));
         }
     }
 
@@ -271,9 +297,12 @@ impl CallbackDataFromFile {
 
     pub fn on_event(&self, record: &EventRecord) {
         self.events_handled.fetch_add(1, Ordering::Relaxed);
-        if let Ok(mut cb) = self.callback.write() {
-            cb(record, &self.schema_locator);
-        }
+        self.failures.report(invoke_trace_callbacks(
+            &self.callbacks,
+            record,
+            &self.schema_locator,
+            self.isolate_callback_panics,
+        ));
     }
 }
 
@@ -340,6 +369,42 @@ mod tests {
 
     fn no_lookup(_: &EventRecord) -> Option<GUID> {
         panic!("the schema must not be looked up for this event")
+    }
+
+    #[test]
+    fn file_callback_failure_disables_only_that_registration() {
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let observe = |index| {
+            let calls = Arc::clone(&calls);
+            move |record: &EventRecord, _: &SchemaLocator| {
+                calls.lock().unwrap().push((record.event_id(), index));
+            }
+        };
+        let first = observe(0);
+        let mut data = CallbackDataFromFile::new(Box::new(move |event, schema| {
+            first(event, schema);
+            panic!("file callback panic");
+        }));
+        data.add_callback(Box::new(observe(1)));
+        data.isolate_callback_panics = true;
+        let data = CallbackData::FromFile(data);
+
+        let mut event = record(PROVIDER_A, HEADER_64_BIT);
+        event.0.EventHeader.EventDescriptor.Id = 11;
+        data.on_event(&event);
+        assert_eq!(
+            data.take_callback_failures(),
+            [CallbackFailure {
+                source: CallbackSource::Trace { callback_index: 0 },
+                event_provider_guid: PROVIDER_A,
+                event_id: 11,
+            }]
+        );
+        event.0.EventHeader.EventDescriptor.Id = 12;
+        data.on_event(&event);
+        assert_eq!(*calls.lock().unwrap(), [(11, 0), (11, 1), (12, 1)]);
+        assert!(data.take_callback_failures().is_empty());
+        assert_eq!(data.events_handled(), 2);
     }
 
     #[test]
