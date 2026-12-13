@@ -4,6 +4,7 @@
 use crate::native::etw_types::DecodingSource;
 use crate::native::tdh::TraceEventInfo;
 use crate::native::tdh_types::{Property, PropertyError, PropertyInfo};
+use crate::parser::layout::EventLayout;
 use once_cell::sync::OnceCell;
 use windows::core::GUID;
 
@@ -16,6 +17,8 @@ use windows::core::GUID;
 pub struct Schema {
     te_info: TraceEventInfo,
     cached_properties: OnceCell<Result<Vec<Property>, PropertyError>>,
+    /// Parser layout derived from `cached_properties`, shared by every event of this type.
+    layout: OnceCell<EventLayout>,
 }
 
 /// Failure to expose the metadata for an event schema.
@@ -78,7 +81,15 @@ impl Schema {
         Schema {
             te_info,
             cached_properties: OnceCell::new(),
+            layout: OnceCell::new(),
         }
+    }
+
+    /// The parser layout for [`Self::properties`], built on first use.
+    pub(crate) fn layout(&self) -> &EventLayout {
+        // Not `properties()`, which logs unsupported types each time it is called.
+        self.layout
+            .get_or_init(|| EventLayout::new(self.try_properties().unwrap_or(&[])))
     }
 
     /// Use the `decoding_source` function to obtain the [DecodingSource] from the `TRACE_EVENT_INFO`
