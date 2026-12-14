@@ -138,6 +138,7 @@ pub use crate::ser::{EventSerializer, EventSerializerOptions};
 pub use crate::trace::FileTrace;
 pub use crate::trace::KernelTrace;
 pub use crate::trace::UserTrace;
+pub use crate::trace::{query_running_trace_names, stop_trace_by_name};
 
 // These types are returned by some public APIs of this crate.
 // They must be re-exported, so that users of the crate have a way to avoid version conflicts
