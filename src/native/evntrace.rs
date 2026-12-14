@@ -10,11 +10,12 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use once_cell::sync::Lazy;
 
-use widestring::U16CStr;
+use widestring::{U16CStr, U16CString};
 use windows::core::GUID;
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::ERROR_ALREADY_EXISTS;
 use windows::Win32::Foundation::ERROR_CTX_CLOSE_PENDING;
+use windows::Win32::Foundation::ERROR_MORE_DATA;
 use windows::Win32::Foundation::ERROR_SUCCESS;
 use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::Diagnostics::Etw;
@@ -45,6 +46,86 @@ pub enum EvntraceNativeError {
 }
 
 pub(crate) type EvntraceNativeResult<T> = Result<T, EvntraceNativeError>;
+
+const INITIAL_QUERY_TRACE_CAPACITY: usize = 64;
+const MAX_QUERY_TRACE_CAPACITY: usize = 256;
+const QUERY_TRACE_NAME_CAPACITY: usize = 1024;
+const QUERY_TRACE_LOGFILE_CAPACITY: usize = 1024;
+
+#[repr(C)]
+struct QueryTraceProperties {
+    properties: Etw::EVENT_TRACE_PROPERTIES,
+    logger_name: [u16; QUERY_TRACE_NAME_CAPACITY],
+    _log_file_name: [u16; QUERY_TRACE_LOGFILE_CAPACITY],
+}
+
+impl Default for QueryTraceProperties {
+    fn default() -> Self {
+        let mut properties = Etw::EVENT_TRACE_PROPERTIES::default();
+        properties.Wnode.BufferSize = std::mem::size_of::<Self>() as u32;
+        properties.LoggerNameOffset = std::mem::offset_of!(Self, logger_name) as u32;
+        properties.LogFileNameOffset = std::mem::offset_of!(Self, _log_file_name) as u32;
+        Self {
+            properties,
+            logger_name: [0; QUERY_TRACE_NAME_CAPACITY],
+            _log_file_name: [0; QUERY_TRACE_LOGFILE_CAPACITY],
+        }
+    }
+}
+
+/// Return the names of ETW sessions visible to the calling process.
+///
+/// `QueryAllTracesW` returns a point-in-time snapshot. The set may change while this function
+/// retries after `ERROR_MORE_DATA`, and the caller's token may not be allowed to query every
+/// session on the system.
+pub(crate) fn query_running_trace_names() -> EvntraceNativeResult<Vec<std::ffi::OsString>> {
+    let mut capacity = INITIAL_QUERY_TRACE_CAPACITY;
+
+    for _ in 0..4 {
+        let mut query_buffers = (0..capacity)
+            .map(|_| QueryTraceProperties::default())
+            .collect::<Vec<_>>();
+        let mut property_array = query_buffers
+            .iter_mut()
+            .map(|buffer| &mut buffer.properties as *mut Etw::EVENT_TRACE_PROPERTIES)
+            .collect::<Vec<_>>();
+        let mut logger_count = 0u32;
+        let status = unsafe { Etw::QueryAllTracesW(&mut property_array, &mut logger_count) };
+
+        if status == ERROR_MORE_DATA
+            || (status == ERROR_SUCCESS && logger_count as usize > capacity)
+        {
+            let reported_capacity = logger_count as usize;
+            let doubled_capacity = capacity.saturating_mul(2);
+            let next_capacity = reported_capacity
+                .max(doubled_capacity)
+                .min(MAX_QUERY_TRACE_CAPACITY);
+            if next_capacity <= capacity {
+                return Err(EvntraceNativeError::IoError(
+                    std::io::Error::from_raw_os_error(ERROR_MORE_DATA.0 as i32),
+                ));
+            }
+            capacity = next_capacity;
+            continue;
+        }
+
+        if status != ERROR_SUCCESS {
+            return Err(EvntraceNativeError::IoError(
+                std::io::Error::from_raw_os_error(status.0 as i32),
+            ));
+        }
+
+        let visible_count = (logger_count as usize).min(query_buffers.len());
+        return Ok(query_buffers[..visible_count]
+            .iter()
+            .map(|buffer| U16CString::from_vec_truncate(buffer.logger_name.to_vec()).to_os_string())
+            .collect());
+    }
+
+    Err(EvntraceNativeError::IoError(
+        std::io::Error::from_raw_os_error(ERROR_MORE_DATA.0 as i32),
+    ))
+}
 
 /// Keeps callback data alive while a trace is open or draining after close.
 ///

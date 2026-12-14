@@ -9,7 +9,7 @@ use std::time::Duration;
 
 use widestring::U16CString;
 use windows::core::GUID;
-use windows::Win32::Foundation::ERROR_WMI_INSTANCE_NOT_FOUND;
+use windows::Win32::Foundation::{ERROR_MORE_DATA, ERROR_WMI_INSTANCE_NOT_FOUND};
 use windows::Win32::System::Diagnostics::Etw;
 
 use self::private::{PrivateRealTimeTraceTrait, PrivateTraceTrait};
@@ -79,6 +79,16 @@ impl From<crate::native::EvntraceNativeError> for TraceError {
 }
 
 type TraceResult<T> = Result<T, TraceError>;
+
+/// Returns the names of currently running ETW sessions visible to the calling process.
+///
+/// This is a point-in-time snapshot: sessions can start or stop immediately after the query. The
+/// caller's Windows token may not have permission to query every session. This function only
+/// enumerates names; it does not reveal enabled providers or take control of a session. Use
+/// [`TraceBuilder::open_existing`] to consume a session or [`stop_trace_by_name`] to stop one.
+pub fn query_running_trace_names() -> TraceResult<Vec<OsString>> {
+    crate::native::evntrace::query_running_trace_names().map_err(TraceError::EtwNativeError)
+}
 
 /// Identifies a callback registration within a trace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1014,8 +1024,12 @@ impl Drop for FileTrace {
 
 /// Stop a trace given its name.
 ///
-/// This function is intended to close a trace you did not start yourself.
-/// Otherwise, you should prefer [`UserTrace::stop()`] or [`KernelTrace::stop()`]
+/// This function explicitly stops the named session and requires permission to control it. If the
+/// session has already stopped, this returns `Ok(())`. Windows may also return `ERROR_MORE_DATA`
+/// after it has already stopped the session; that result is treated as success here.
+///
+/// This function is intended for a session you did not start yourself. For an owned session, prefer
+/// [`UserTrace::stop()`] or [`KernelTrace::stop()`].
 pub fn stop_trace_by_name(trace_name: &str) -> TraceResult<()> {
     let trace_properties = TraceProperties::default();
     let flags = Etw::EVENT_TRACE_FLAG::default();
@@ -1031,8 +1045,10 @@ pub fn stop_trace_by_name(trace_name: &str) -> TraceResult<()> {
 
     let result = control_trace_by_name(&mut properties, &wide_name, Etw::EVENT_TRACE_CONTROL_STOP);
     if let Err(e) = result {
-        if e.code() == ERROR_WMI_INSTANCE_NOT_FOUND.to_hresult() {
-            // This is not an error, it just means the trace was not running
+        if e.code() == ERROR_WMI_INSTANCE_NOT_FOUND.to_hresult()
+            || e.code() == ERROR_MORE_DATA.to_hresult()
+        {
+            // These statuses mean the session is no longer running after a STOP request.
             return Ok(());
         }
         return Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(
