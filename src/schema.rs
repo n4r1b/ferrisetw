@@ -27,12 +27,15 @@ pub struct Schema {
 pub enum SchemaMetadataError {
     /// The schema contains a property shape that the current parser does not support.
     UnsupportedType(&'static str),
+    /// The requested path does not identify a structure.
+    InvalidStructurePath,
 }
 
 impl std::fmt::Display for SchemaMetadataError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::UnsupportedType(kind) => write!(f, "unsupported property type: {kind}"),
+            Self::InvalidStructurePath => write!(f, "invalid structure path"),
         }
     }
 }
@@ -49,31 +52,40 @@ impl<'a> PropertyMetadata<'a> {
     pub fn name(&self) -> &'a str {
         &self.property.name
     }
-    /// Original Windows `TDH_IN_TYPE` value, including unrecognized codes.
+    /// Original Windows `TDH_IN_TYPE` value, including unrecognized codes. Structures return zero.
     pub fn input_type(&self) -> u16 {
         if let Some((input, _)) = self.property.raw_types {
             return input;
         }
         match self.property.info {
+            PropertyInfo::Struct { .. } => 0,
             PropertyInfo::Value { in_type, .. } | PropertyInfo::Array { in_type, .. } => {
                 in_type as u16
             }
         }
     }
-    /// Original Windows `TDH_OUT_TYPE` value, including unrecognized codes.
+    /// Original Windows `TDH_OUT_TYPE` value, including unrecognized codes. Structures return zero.
     pub fn output_type(&self) -> u16 {
         if let Some((_, output)) = self.property.raw_types {
             return output;
         }
         match self.property.info {
+            PropertyInfo::Struct { .. } => 0,
             PropertyInfo::Value { out_type, .. } | PropertyInfo::Array { out_type, .. } => {
                 out_type as u16
             }
         }
     }
+    /// Whether this property is a structure.
+    pub fn is_struct(&self) -> bool {
+        matches!(self.property.info, PropertyInfo::Struct { .. })
+    }
     /// Whether the existing parser classifies this property as an array.
     pub fn is_array(&self) -> bool {
-        matches!(self.property.info, PropertyInfo::Array { .. })
+        matches!(
+            self.property.info,
+            PropertyInfo::Array { .. } | PropertyInfo::Struct { count: Some(_), .. }
+        )
     }
 }
 impl Schema {
@@ -186,11 +198,10 @@ impl Schema {
         }
     }
 
-    /// List property metadata in schema order, borrowed from this schema.
+    /// List top-level property metadata in schema order, borrowed from this schema.
     ///
-    /// Returns an error if any property is a structure or has a custom schema,
-    /// which the current parser does not support. A successful empty iterator
-    /// therefore represents a schema without properties, not a hidden error.
+    /// Returns an error for unsupported custom schemas. A successful empty iterator
+    /// represents a schema without top-level properties.
     /// Type codes are preserved even when the parser does not recognize them.
     /// Metadata does not guarantee a type is parseable.
     pub fn property_metadata(
@@ -198,7 +209,46 @@ impl Schema {
     ) -> Result<impl ExactSizeIterator<Item = PropertyMetadata<'_>> + '_, SchemaMetadataError> {
         metadata_view(self.try_properties())
     }
+    /// List the members of a structure. Each path component names a structure,
+    /// starting at the top level. Array indices are unnecessary for metadata.
+    pub fn struct_member_metadata(
+        &self,
+        path: &[&str],
+    ) -> Result<impl ExactSizeIterator<Item = PropertyMetadata<'_>> + '_, SchemaMetadataError> {
+        if path.is_empty() {
+            return Err(SchemaMetadataError::InvalidStructurePath);
+        }
+        let all = self.all_properties().map_err(|error| match error {
+            PropertyError::UnimplementedType(kind) => SchemaMetadataError::UnsupportedType(kind),
+        })?;
+        let mut properties = self.try_properties().map_err(|error| match error {
+            PropertyError::UnimplementedType(kind) => SchemaMetadataError::UnsupportedType(kind),
+        })?;
+        for name in path {
+            let property = properties
+                .iter()
+                .find(|property| property.name == *name)
+                .ok_or(SchemaMetadataError::InvalidStructurePath)?;
+            let PropertyInfo::Struct { start, members, .. } = property.info else {
+                return Err(SchemaMetadataError::InvalidStructurePath);
+            };
+            let start = usize::from(start);
+            properties = all
+                .get(start..start + usize::from(members))
+                .ok_or(SchemaMetadataError::InvalidStructurePath)?;
+        }
+        metadata_view(Ok(properties))
+    }
+
     pub(crate) fn try_properties(&self) -> Result<&[Property], PropertyError> {
+        let all = self.all_properties()?;
+        all.get(..self.te_info.top_level_property_count())
+            .ok_or(PropertyError::UnimplementedType(
+                "invalid top-level property count",
+            ))
+    }
+
+    pub(crate) fn all_properties(&self) -> Result<&[Property], PropertyError> {
         let cache = self.cached_properties.get_or_init(|| {
             let mut cache = Vec::new();
             for property in self.te_info.properties() {

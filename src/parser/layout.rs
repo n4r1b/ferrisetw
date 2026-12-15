@@ -16,6 +16,7 @@ use crate::native::tdh_types::{Property, PropertyCount, PropertyInfo, PropertyLe
 /// This must agree with [`Parser::find_property_size`](super::Parser::find_property_size), which calls it first.
 pub(crate) fn fixed_property_size(property: &Property, pointer_size: usize) -> Option<usize> {
     match property.info {
+        PropertyInfo::Struct { .. } => None,
         PropertyInfo::Value {
             in_type, length, ..
         } => {
