@@ -80,6 +80,19 @@ impl From<crate::native::EvntraceNativeError> for TraceError {
 
 type TraceResult<T> = Result<T, TraceError>;
 
+fn trace_name_to_wide(name: &str) -> TraceResult<U16CString> {
+    // The properties buffer stores UTF-16 code units, including a separate terminator.
+    if name
+        .encode_utf16()
+        .take(crate::native::etw_types::TRACE_NAME_MAX_CHARS + 1)
+        .count()
+        > crate::native::etw_types::TRACE_NAME_MAX_CHARS
+    {
+        return Err(TraceError::InvalidTraceName);
+    }
+    U16CString::from_str(name).map_err(|_| TraceError::InvalidTraceName)
+}
+
 /// Returns the names of currently running ETW sessions visible to the calling process.
 ///
 /// This is a point-in-time snapshot: sessions can start or stop immediately after the query. The
@@ -374,7 +387,7 @@ impl UserTrace {
             etl_dump_file: None,
             rt_callback_data: RealTimeCallbackData::new(TraceKind::User),
             properties: TraceProperties::default(),
-            stop_if_exist: true,
+            stop_if_exist: false,
             stack_events: Vec::new(),
             raw_timestamps: false,
             trace_kind: PhantomData,
@@ -405,7 +418,7 @@ impl KernelTrace {
             etl_dump_file: None,
             rt_callback_data: RealTimeCallbackData::new(TraceKind::Kernel),
             properties: TraceProperties::default(),
-            stop_if_exist: true,
+            stop_if_exist: false,
             stack_events: Vec::new(),
             raw_timestamps: false,
             trace_kind: PhantomData,
@@ -635,7 +648,8 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
     ///
     /// For kernel traces on Windows Versions older than Win8, this method won't change the trace name. In those versions the trace name will be set to "NT Kernel Logger".
     ///
-    /// Note: this trace name may be truncated to a few hundred characters if it is too long.
+    /// Names containing a null or exceeding 200 UTF-16 code units are rejected by
+    /// [`Self::start`] and [`Self::open_existing`] with [`TraceError::InvalidTraceName`].
     pub fn named(mut self, name: String) -> Self {
         if T::TRACE_KIND == private::TraceKind::Kernel && !version_helper::is_win8_or_greater() {
             self.name = String::from(KERNEL_LOGGER_NAME);
@@ -693,6 +707,14 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
         self
     }
 
+    /// Control whether to stop an existing session with this name before starting.
+    ///
+    /// The default is `false`. A duplicate start then returns
+    /// `EvntraceNativeError::AlreadyExist`. Setting this to `true` can stop a
+    /// session created by another process. Use [`Self::open_existing`] to observe
+    /// a running session without stopping it. To recover a session you own
+    /// after a controller exits, use [`stop_trace_by_name`] before restarting.
+    /// Query results depend on the caller's Windows permissions.
     pub fn stop_if_exist(mut self, b: bool) -> Self {
         self.stop_if_exist = b;
         self
@@ -721,14 +743,10 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
                 ),
             )));
         }
+        let trace_wide_name = trace_name_to_wide(&self.name)?;
         if self.stop_if_exist {
             stop_trace_by_name(&self.name)?;
         }
-        // Prepare a wide version of the trace name
-        let trace_wide_name = U16CString::from_str_truncate(self.name);
-        let mut trace_wide_vec = trace_wide_name.into_vec();
-        trace_wide_vec.truncate(crate::native::etw_types::TRACE_NAME_MAX_CHARS);
-        let trace_wide_name = U16CString::from_vec_truncate(trace_wide_vec);
 
         // Prepare a wide version of the ETL dump file path
         let wide_etl_dump_file = match self.etl_dump_file {
@@ -857,11 +875,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
                 ),
             )));
         }
-        // Prepare a wide version of the trace name
-        let trace_wide_name = U16CString::from_str_truncate(self.name);
-        let mut trace_wide_vec = trace_wide_name.into_vec();
-        trace_wide_vec.truncate(crate::native::etw_types::TRACE_NAME_MAX_CHARS);
-        let trace_wide_name = U16CString::from_vec_truncate(trace_wide_vec);
+        let trace_wide_name = trace_name_to_wide(&self.name)?;
 
         let flags = self.rt_callback_data.provider_flags::<T>();
         let callback_data = Box::new(Arc::new(CallbackData::RealTime(self.rt_callback_data)));
@@ -1080,6 +1094,31 @@ fn kernel_group_mask(providers: &[Provider]) -> Option<PERFINFO_GROUPMASK> {
 mod test {
     use super::*;
     use crate::provider::kernel_providers;
+
+    #[test]
+    fn trace_builders_do_not_stop_existing_sessions_by_default() {
+        assert!(!UserTrace::new().stop_if_exist);
+        assert!(!KernelTrace::new().stop_if_exist);
+    }
+
+    #[test]
+    fn trace_names_reject_truncation_and_embedded_nulls() {
+        let limit = crate::native::etw_types::TRACE_NAME_MAX_CHARS;
+        assert!(trace_name_to_wide(&"x".repeat(limit)).is_ok());
+        assert!(matches!(
+            trace_name_to_wide(&"x".repeat(limit + 1)),
+            Err(TraceError::InvalidTraceName)
+        ));
+        assert!(trace_name_to_wide(&format!("{}😀", "x".repeat(limit - 2))).is_ok());
+        assert!(matches!(
+            trace_name_to_wide(&format!("{}😀", "x".repeat(limit - 1))),
+            Err(TraceError::InvalidTraceName)
+        ));
+        assert!(matches!(
+            trace_name_to_wide("a\0b"),
+            Err(TraceError::InvalidTraceName)
+        ));
+    }
 
     #[test]
     #[ignore = "requires permission to create and query an ETW session"]

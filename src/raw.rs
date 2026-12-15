@@ -126,7 +126,7 @@ impl RawKernelTraceBuilder {
         self.inner = self.inner.named(name);
         self
     }
-    /// Configure whether a same-named session is stopped before starting.
+    /// Configure whether a same-named session is stopped before starting. The default is `false`.
     pub fn stop_if_exist(mut self, stop: bool) -> Self {
         self.inner = self.inner.stop_if_exist(stop);
         self
