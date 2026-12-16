@@ -18,12 +18,20 @@ enum HowToProcess {
 
 #[test]
 fn trace_lifetime() {
+    // Names that cannot be represented in the properties buffer must not be truncated.
+    assert!(matches!(
+        UserTrace::new().named("x".repeat(201)).start(),
+        Err(ferrisetw::trace::TraceError::InvalidTraceName)
+    ));
     // List of (names to request, ASCII part to look for)
     const NAME_EXAMPLES: [(&str, &str); 4] = [
         ("simple-trace-name", "simple-trace-name"),
-        ("998877",            "998877"),
-        ("My Ütf-8 tråce",    "tf-8 tr"),
-        ("My Ütf-8 tråce name, that has quite a løøøøøøøøøøøøøøøøøøøøøng name, 😎 a very λονɣ name indeed (which is even longer than TRACE_NAME_MAX_CHARS). My Ütf-8 tråce name, that has quite a løøøøøøøøøøøøøøøøøøøøøng name, 😎 a very λονɣ name indeed (which is even longer than TRACE_NAME_MAX_CHARS).", "that has quite a"),
+        ("998877", "998877"),
+        ("My Ütf-8 tråce", "tf-8 tr"),
+        (
+            "My Ütf-8 tråce name, that has quite a long name, 😎 and λονɣ text.",
+            "that has quite a",
+        ),
     ];
 
     const HOW_TO_PROCESS: [HowToProcess; 3] = [
