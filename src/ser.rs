@@ -34,7 +34,7 @@ use crate::native::time::{FileTime, SystemTime};
 use crate::parser::Parser;
 use crate::schema::Schema;
 use crate::GUID;
-use serde::ser::{SerializeMap, SerializeStruct};
+use serde::ser::{SerializeMap, SerializeSeq, SerializeStruct};
 use std::net::IpAddr;
 use windows::Win32::System::Diagnostics::Etw::{EVENT_DESCRIPTOR, EVENT_HEADER};
 
@@ -259,10 +259,17 @@ impl serde::ser::Serialize for EventSer<'_, '_> {
         };
 
         for prop in props {
+            if matches!(prop.info, PropertyInfo::Struct { .. }) {
+                len += 1;
+                continue;
+            }
             if prop.get_parser().is_some() {
                 len += 1;
             } else if self.options.fail_unimplemented {
                 match prop.info {
+                    PropertyInfo::Struct { .. } => {
+                        return Err(serde::ser::Error::custom("invalid structure"))
+                    }
                     PropertyInfo::Value {
                         in_type, out_type, ..
                     } => {
@@ -288,11 +295,107 @@ impl serde::ser::Serialize for EventSer<'_, '_> {
 
         let mut state = serializer.serialize_map(Some(len))?;
         for prop in props {
-            if let Some(s) = prop.get_parser() {
+            if matches!(prop.info, PropertyInfo::Struct { .. }) {
+                state.serialize_entry(
+                    &prop.name,
+                    &StructSer {
+                        parser: self.parser,
+                        parents: Vec::new(),
+                        name: &prop.name,
+                        options: self.options,
+                    },
+                )?;
+            } else if let Some(s) = prop.get_parser() {
                 s.0.ser::<S>(&mut state, prop, self.parser, self.record)?;
             }
         }
         state.end()
+    }
+}
+
+struct StructSer<'a, 'b> {
+    parser: &'a Parser<'b, 'b>,
+    parents: Vec<(&'a str, u32)>,
+    name: &'a str,
+    options: &'a EventSerializerOptions,
+}
+
+struct StructElementSer<'a, 'b> {
+    parser: &'a Parser<'b, 'b>,
+    path: Vec<(&'a str, u32)>,
+    options: &'a EventSerializerOptions,
+}
+
+impl serde::ser::Serialize for StructSer<'_, '_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let property = self
+            .parser
+            .struct_property_at(&self.parents, self.name)
+            .map_err(serde::ser::Error::custom)?;
+        let count = self
+            .parser
+            .struct_count_at(&self.parents, self.name)
+            .map_err(serde::ser::Error::custom)?;
+        let element = |index| {
+            let mut path = self.parents.clone();
+            path.push((self.name, index));
+            StructElementSer {
+                parser: self.parser,
+                path,
+                options: self.options,
+            }
+        };
+        if matches!(property.info, PropertyInfo::Struct { count: None, .. }) {
+            return element(0).serialize(serializer);
+        }
+        let mut sequence = serializer.serialize_seq(Some(count))?;
+        for index in 0..count {
+            sequence.serialize_element(&element(index as u32))?;
+        }
+        sequence.end()
+    }
+}
+
+impl serde::ser::Serialize for StructElementSer<'_, '_> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        let members = self
+            .parser
+            .struct_members_at(&self.path)
+            .map_err(serde::ser::Error::custom)?;
+        let mut map = serializer.serialize_map(None)?;
+        for member in members {
+            if matches!(member.info, PropertyInfo::Struct { .. }) {
+                map.serialize_entry(
+                    &member.name,
+                    &StructSer {
+                        parser: self.parser,
+                        parents: self.path.clone(),
+                        name: &member.name,
+                        options: self.options,
+                    },
+                )?;
+                continue;
+            }
+            let Some(handler) = member.get_parser() else {
+                if self.options.fail_unimplemented {
+                    return Err(serde::ser::Error::custom(format!(
+                        "not implemented {}",
+                        member.name
+                    )));
+                }
+                continue;
+            };
+            let result = self
+                .parser
+                .with_struct_path_member(&self.path, &member.name, |parser, property| {
+                    handler
+                        .0
+                        .ser::<S>(&mut map, property, parser, parser.record)
+                })
+                .map_err(serde::ser::Error::custom)?;
+            result?;
+        }
+        map.end()
     }
 }
 
@@ -430,6 +533,7 @@ impl PropSerable for PropertyInfo {
     fn get_parser(&self) -> Option<PropSer> {
         // give the output type parser first if there is one, otherwise use the input type
         match self {
+            PropertyInfo::Struct { .. } => None,
             PropertyInfo::Value {
                 in_type, out_type, ..
             } => match out_type {

@@ -5,6 +5,10 @@
 //!
 //! This module shouldn't be accessed directly. Modules from the the crate level provide a safe API to interact
 //! with the crate
+#[path = "tdh_properties.rs"]
+mod properties;
+pub(crate) use properties::property_member_bytes;
+
 use std::alloc::Layout;
 
 use super::etw_types::*;
@@ -165,6 +169,10 @@ impl TraceEventInfo {
 
     pub fn opcode_name(&self) -> String {
         extract_utf16_string!(self, OpcodeNameOffset);
+    }
+
+    pub(crate) fn top_level_property_count(&self) -> usize {
+        self.as_raw().TopLevelPropertyCount as usize
     }
 
     pub fn properties(&self) -> PropertyIterator<'_> {

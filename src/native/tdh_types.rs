@@ -57,6 +57,12 @@ impl Default for PropertyLength {
 
 #[derive(Debug, Clone)]
 pub enum PropertyInfo {
+    /// A structure whose members occupy a range in the TDH property array.
+    Struct {
+        start: u16,
+        members: u16,
+        count: Option<PropertyCount>,
+    },
     Value {
         /// TDH In type of the property
         in_type: TdhInType,
@@ -108,8 +114,32 @@ impl Property {
         let flags = PropertyFlags::from(property.Flags);
 
         if flags.contains(PropertyFlags::PROPERTY_STRUCT) {
-            Err(PropertyError::UnimplementedType("structure"))
-        } else if flags.contains(PropertyFlags::PROPERTY_HAS_CUSTOM_SCHEMA) {
+            // Safety: the struct union member is selected by PROPERTY_STRUCT.
+            let structure = unsafe { property.Anonymous1.structType };
+            let count = if flags.contains(PropertyFlags::PROPERTY_PARAM_COUNT) {
+                Some(PropertyCount::Index(unsafe {
+                    property.Anonymous2.countPropertyIndex
+                }))
+            } else {
+                let count = unsafe { property.Anonymous2.count };
+                if flags.contains(PropertyFlags::PROPERTY_PARAM_FIXED_COUNT) || count != 1 {
+                    Some(PropertyCount::Count(count))
+                } else {
+                    None
+                }
+            };
+            return Ok(Property {
+                name,
+                flags,
+                raw_types: None,
+                info: PropertyInfo::Struct {
+                    start: structure.StructStartIndex,
+                    members: structure.NumOfStructMembers,
+                    count,
+                },
+            });
+        }
+        if flags.contains(PropertyFlags::PROPERTY_HAS_CUSTOM_SCHEMA) {
             Err(PropertyError::UnimplementedType("has custom schema"))
         } else {
             // The property is a non-struct type. It makes sense to access these fields of the unions
@@ -272,3 +302,7 @@ impl From<Etw::PROPERTY_FLAGS> for PropertyFlags {
 #[cfg(test)]
 #[path = "array_count_tests.rs"]
 mod array_count_tests;
+
+#[cfg(test)]
+#[path = "struct_property_tests.rs"]
+mod struct_property_tests;

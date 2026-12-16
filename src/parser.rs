@@ -15,6 +15,9 @@ use std::sync::{Mutex, PoisonError};
 use windows::core::GUID;
 use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS};
 
+#[path = "parser/structures.rs"]
+mod structures;
+
 #[path = "parser/layout.rs"]
 pub(crate) mod layout;
 use layout::EventLayout;
@@ -167,7 +170,9 @@ impl ParseState {
 #[allow(dead_code)]
 pub struct Parser<'schema, 'record> {
     properties: &'schema [Property],
-    record: &'record EventRecord,
+    all_properties: &'schema [Property],
+    single_property: Option<PropertySlice<'schema, 'record>>,
+    pub(crate) record: &'record EventRecord,
     /// Layout cached by the schema.
     layout: &'schema EventLayout,
     cache: Mutex<ParseState>,
@@ -193,6 +198,8 @@ impl<'schema, 'record> Parser<'schema, 'record> {
         Parser {
             record: event_record,
             properties: schema.properties(),
+            all_properties: schema.all_properties().unwrap_or(&[]),
+            single_property: None,
             layout: schema.layout(),
             cache: Mutex::new(ParseState::default()),
         }
@@ -209,6 +216,8 @@ impl<'schema, 'record> Parser<'schema, 'record> {
         Parser {
             record: event_record,
             properties,
+            all_properties: properties,
+            single_property: None,
             layout,
             cache: Mutex::new(ParseState::default()),
         }
@@ -271,6 +280,13 @@ impl<'schema, 'record> Parser<'schema, 'record> {
     }
 
     fn find_property(&self, name: &str) -> ParserResult<PropertySlice<'schema, 'record>> {
+        if let Some(property) = self.single_property {
+            return if property.property.name == name {
+                Ok(property)
+            } else {
+                Err(ParserError::NotFound)
+            };
+        }
         // Resolve the name to the index of the first property with that name.
         let index = self.layout.find(name).ok_or(ParserError::NotFound)?;
 
@@ -488,6 +504,49 @@ impl_try_parse_primitive_array!(u32, InTypeUInt32);
 impl_try_parse_primitive_array!(i32, InTypeInt32);
 impl_try_parse_primitive_array!(u64, InTypeUInt64);
 impl_try_parse_primitive_array!(i64, InTypeInt64);
+// Owned arrays allow structure members returned by TDH to be decoded without
+// relying on the alignment or lifetime of the temporary property buffer.
+macro_rules! impl_try_parse_owned_primitive_array {
+    ($T:ident, $expected:ident) => {
+        impl private::TryParse<Vec<$T>> for Parser<'_, '_> {
+            fn try_parse_impl(&self, name: &str) -> ParserResult<Vec<$T>> {
+                let property = self.find_property(name)?;
+                match property.property.info {
+                    PropertyInfo::Array { in_type, .. }
+                        if primitive_type_matches(
+                            in_type,
+                            TdhInType::$expected,
+                            std::mem::size_of::<$T>(),
+                            self.record,
+                        ) =>
+                    {
+                        let mut chunks = property.buffer.chunks_exact(std::mem::size_of::<$T>());
+                        let values = chunks
+                            .by_ref()
+                            .map(|chunk| {
+                                let mut bytes = [0; std::mem::size_of::<$T>()];
+                                bytes.copy_from_slice(chunk);
+                                <$T>::from_le_bytes(bytes)
+                            })
+                            .collect();
+                        if !chunks.remainder().is_empty() {
+                            return Err(ParserError::LengthMismatch);
+                        }
+                        Ok(values)
+                    }
+                    _ => Err(ParserError::InvalidType),
+                }
+            }
+        }
+    };
+}
+
+impl_try_parse_owned_primitive_array!(u16, InTypeUInt16);
+impl_try_parse_owned_primitive_array!(i16, InTypeInt16);
+impl_try_parse_owned_primitive_array!(u32, InTypeUInt32);
+impl_try_parse_owned_primitive_array!(i32, InTypeInt32);
+impl_try_parse_owned_primitive_array!(u64, InTypeUInt64);
+impl_try_parse_owned_primitive_array!(i64, InTypeInt64);
 
 /// The `String` impl of the `TryParse` trait should be used to retrieve the following [TdhInTypes]:
 ///
