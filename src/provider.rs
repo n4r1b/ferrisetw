@@ -2,7 +2,7 @@
 //!
 //! Provides an abstraction over an [ETW Provider](https://docs.microsoft.com/en-us/windows/win32/etw/about-event-tracing#providers)
 use crate::native::etw_types::event_record::EventRecord;
-use crate::native::pla;
+use crate::native::tdh;
 use crate::schema_locator::SchemaLocator;
 use crate::trace::callback_data::{invoke_callbacks, CallbackSlot, PanicPayload};
 
@@ -19,7 +19,7 @@ pub use trace_flags::TraceFlags;
 /// Provider module errors
 #[derive(Debug)]
 pub enum ProviderError {
-    /// Wrapper over an internal [PlaError](crate::native::PlaError)
+    /// Wrapper over the legacy provider lookup error.
     ComProvider(crate::native::PlaError),
 }
 
@@ -130,11 +130,8 @@ impl Provider {
 
     /// Create a Provider defined by its name.
     ///
-    /// This function will look for the Provider GUID by means of the [ITraceDataProviderCollection](https://docs.microsoft.com/en-us/windows/win32/api/pla/nn-pla-itracedataprovidercollection)
-    /// interface.
-    ///
-    /// # Remark
-    /// This function is considerably slow, prefer using the `by_guid` function when possible
+    /// This function will look for the Provider GUID using the event tracing
+    /// [trace data helper (TDH) header](https://learn.microsoft.com/en-us/windows/win32/api/tdh/nf-tdh-tdhenumerateproviders).
     ///
     /// # Example
     /// ```
@@ -142,7 +139,9 @@ impl Provider {
     /// let my_provider = Provider::by_name("Microsoft-Windows-WinINet").unwrap().build();
     /// ```
     pub fn by_name(name: &str) -> Result<ProviderBuilder, crate::native::PlaError> {
-        let guid = unsafe { pla::get_provider_guid(name) }?;
+        let guid = tdh::get_provider_guid(name)
+            .map_err(crate::native::PlaError::from)?
+            .ok_or(crate::native::PlaError::NotFound)?;
         Ok(Self::by_guid(guid))
     }
 }
