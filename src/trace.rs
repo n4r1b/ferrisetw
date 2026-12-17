@@ -26,6 +26,7 @@ use crate::utils;
 use crate::EventRecord;
 use crate::SchemaLocator;
 
+pub use crate::native::etw_types::ClockType;
 pub use crate::native::etw_types::DumpFileLoggingMode;
 pub use crate::native::etw_types::LoggingMode;
 
@@ -366,6 +367,7 @@ pub struct TraceBuilder<T: RealTimeTraceTrait> {
     name: String,
     etl_dump_file: Option<DumpFileParams>,
     properties: TraceProperties,
+    clock_type: ClockType,
     rt_callback_data: RealTimeCallbackData,
     stop_if_exist: bool,
     stack_events: Vec<KernelStackEvent>,
@@ -390,6 +392,7 @@ impl UserTrace {
             stop_if_exist: false,
             stack_events: Vec::new(),
             raw_timestamps: false,
+            clock_type: ClockType::default(),
             trace_kind: PhantomData,
         }
     }
@@ -421,6 +424,7 @@ impl KernelTrace {
             stop_if_exist: false,
             stack_events: Vec::new(),
             raw_timestamps: false,
+            clock_type: ClockType::default(),
             trace_kind: PhantomData,
         };
         // Not all names are valid. Let's use the setter to check them for us
@@ -668,6 +672,14 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
         self
     }
 
+    /// Define the clock that stamps the events of the trace.
+    ///
+    /// Defaults to [`ClockType::QueryPerformanceCounter`]. See [`ClockType`] for the trade-offs of each clock.
+    pub fn set_clock_type(mut self, clock_type: ClockType) -> Self {
+        self.clock_type = clock_type;
+        self
+    }
+
     /// Define a dump file for the events.
     ///
     /// If set, events will be dumped to a file on disk.<br/>
@@ -774,6 +786,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
                 .as_ref()
                 .map(|(path, params, max_size)| (path.as_ucstr(), *params, *max_size)),
             &self.properties,
+            self.clock_type,
             flags,
         )?;
 
@@ -915,6 +928,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
                         .as_ref()
                         .map(|(path, params, max_size)| (path.as_ucstr(), *params, *max_size)),
                     &self.properties,
+                    self.clock_type,
                     flags,
                 ),
                 ControlHandle { Value: 0 },
@@ -1054,6 +1068,7 @@ pub fn stop_trace_by_name(trace_name: &str) -> TraceResult<()> {
         &wide_name,
         None, // MSDN says the dump file name (if any) must be populated for a EVENT_TRACE_CONTROL_STOP, but experience shows this is not necessary.
         &trace_properties,
+        ClockType::default(),
         flags,
     );
 
@@ -1093,8 +1108,120 @@ fn kernel_group_mask(providers: &[Provider]) -> Option<PERFINFO_GROUPMASK> {
 #[cfg(test)]
 mod test {
     use super::*;
+    use crate::parser::Parser;
+    use crate::provider::Provider;
+    use crate::{EventRecord, SchemaLocator};
+    use std::sync::mpsc;
+    use std::time::Duration;
+    use windows::core::HSTRING;
+    use windows::Win32::Foundation::{FreeLibrary, HMODULE};
+    use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_FLAGS};
+
     use crate::provider::kernel_providers;
 
+    #[test]
+    fn system_time_clock_is_reported_by_kernel_session_and_receives_event() {
+        struct TemporaryLibrary {
+            directory: std::path::PathBuf,
+            path: std::path::PathBuf,
+        }
+        impl Drop for TemporaryLibrary {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.path);
+                let _ = std::fs::remove_dir(&self.directory);
+            }
+        }
+        struct LoadedLibrary(HMODULE);
+        impl Drop for LoadedLibrary {
+            fn drop(&mut self) {
+                // Safety: this guard owns the reference returned by LoadLibraryExW.
+                let _ = unsafe { FreeLibrary(self.0) };
+            }
+        }
+
+        let process_id = std::process::id();
+        let system_directory =
+            std::path::PathBuf::from(std::env::var_os("SystemRoot").expect("locate Windows"))
+                .join("System32");
+        let directory = std::env::temp_dir().join(format!(
+            "ferrisetw-clock-{}-{}",
+            process_id,
+            utils::rand_string()
+        ));
+        std::fs::create_dir(&directory).expect("create the test directory");
+        let library_name = format!("ferrisetw-clock-{}.dll", utils::rand_string());
+        let library = TemporaryLibrary {
+            path: directory.join(&library_name),
+            directory,
+        };
+        // A unique path ensures the DLL is mapped even if the original is already loaded.
+        std::fs::copy(system_directory.join("version.dll"), &library.path)
+            .expect("copy the test library");
+
+        let (sender, receiver) = mpsc::channel();
+        let provider = Provider::kernel(&kernel_providers::IMAGE_LOAD_PROVIDER)
+            .add_callback(
+                move |record: &EventRecord, schema_locator: &SchemaLocator| {
+                    if record.process_id() != process_id {
+                        return;
+                    }
+                    let Ok(schema) = schema_locator.event_schema(record) else {
+                        return;
+                    };
+                    let parser = Parser::create(record, &schema);
+                    if parser
+                        .try_parse::<String>("FileName")
+                        .is_ok_and(|file_name| file_name.ends_with(&library_name))
+                    {
+                        let _ = sender.send(());
+                    }
+                },
+            )
+            .build();
+
+        let name = format!(
+            "ferrisetw-system-clock-{}-{}",
+            process_id,
+            utils::rand_string()
+        );
+        let trace = KernelTrace::new()
+            .named(name.clone())
+            .set_clock_type(ClockType::SystemTime)
+            .enable(provider)
+            .start_and_process()
+            .expect("start the test kernel trace");
+
+        let wide_name = U16CString::from_str(&name).expect("encode the trace name");
+        let mut properties = EventTraceProperties::new::<KernelTrace>(
+            &wide_name,
+            None,
+            &TraceProperties::default(),
+            ClockType::QueryPerformanceCounter,
+            Etw::EVENT_TRACE_FLAG::default(),
+        );
+        control_trace(
+            &mut properties,
+            trace.control_handle,
+            Etw::EVENT_TRACE_CONTROL_QUERY,
+        )
+        .expect("query the started kernel trace");
+        // Safety: the properties buffer is valid and ControlTraceW has just filled its WNODE.
+        let selected_clock = unsafe { (*properties.as_mut_ptr()).Wnode.ClientContext };
+        assert_eq!(selected_clock, ClockType::SystemTime as u32);
+
+        std::thread::sleep(Duration::from_secs(1));
+        let path = HSTRING::from(library.path.to_string_lossy().as_ref());
+        // Safety: LoadLibraryExW receives the full path of the copied test DLL.
+        let module = unsafe { LoadLibraryExW(&path, None, LOAD_LIBRARY_FLAGS::default()) }
+            .expect("load the test library");
+        let module = LoadedLibrary(module);
+
+        receiver
+            .recv_timeout(Duration::from_secs(10))
+            .expect("receive the image-load event while the module is loaded");
+        drop(module);
+        trace.stop().expect("stop the test kernel trace");
+    }
     #[test]
     fn trace_builders_do_not_stop_existing_sessions_by_default() {
         assert!(!UserTrace::new().stop_if_exist);
@@ -1146,6 +1273,7 @@ mod test {
                 &wide_name,
                 None,
                 &TraceProperties::default(),
+                ClockType::default(),
                 Etw::EVENT_TRACE_FLAG::default(),
             );
             let query =
@@ -1230,6 +1358,7 @@ mod test {
             &wide_name,
             None,
             &TraceProperties::default(),
+            ClockType::default(),
             Etw::EVENT_TRACE_FLAG::default(),
         );
         let query =
@@ -1270,6 +1399,27 @@ mod test {
 
         let group_mask = kernel_group_mask(&[image_load, object_manager, custom]).unwrap();
         assert_eq!(group_mask.masks, [image_load_flags, 0, 0, 0, 0x41, 0, 0, 0]);
+    }
+
+    #[test]
+    fn user_trace_defaults_to_qpc_clock() {
+        let builder = UserTrace::new();
+
+        assert_eq!(builder.clock_type, ClockType::QueryPerformanceCounter);
+    }
+
+    #[test]
+    fn kernel_trace_defaults_to_qpc_clock() {
+        let builder = KernelTrace::new();
+
+        assert_eq!(builder.clock_type, ClockType::QueryPerformanceCounter);
+    }
+
+    #[test]
+    fn raw_kernel_trace_uses_qpc_clock() {
+        let builder = KernelTrace::new().with_raw_timestamps();
+
+        assert_eq!(builder.clock_type, ClockType::QueryPerformanceCounter);
     }
 
     #[test]
