@@ -311,43 +311,34 @@ impl TraceTrait for FileTrace {
 ///
 /// To stop the session, you can drop this instance
 #[derive(Debug)]
-#[allow(clippy::redundant_allocation)] // see https://github.com/n4r1b/ferrisetw/issues/72
 pub struct UserTrace {
     properties: EventTraceProperties,
     control_handle: ControlHandle,
     trace_handle: TraceHandle,
-    // CallbackData is
-    // * `Arc`ed, so that dropping a Trace while a callback is still running is not an issue
-    // * `Boxed`, so that the `UserTrace` can be moved around the stack (e.g. returned by a function) but the pointers to the `CallbackData` given to Windows ETW API stay valid
-    callback_data: Box<Arc<CallbackData>>,
+    // The Arc keeps the context address stable when the trace moves.
+    callback_data: Arc<CallbackData>,
 }
 
 /// A real-time trace session to collect events from kernel-mode drivers
 ///
 /// To stop the session, you can drop this instance
 #[derive(Debug)]
-#[allow(clippy::redundant_allocation)] // see https://github.com/n4r1b/ferrisetw/issues/72
 pub struct KernelTrace {
     properties: EventTraceProperties,
     control_handle: ControlHandle,
     trace_handle: TraceHandle,
-    // CallbackData is
-    // * `Arc`ed, so that dropping a Trace while a callback is still running is not an issue
-    // * `Boxed`, so that the `UserTrace` can be moved around the stack (e.g. returned by a function) but the pointers to the `CallbackData` given to Windows ETW API stay valid
-    callback_data: Box<Arc<CallbackData>>,
+    // The Arc keeps the context address stable when the trace moves.
+    callback_data: Arc<CallbackData>,
 }
 
 /// A trace session that reads events from an ETL file
 ///
 /// To stop the session, you can drop this instance
 #[derive(Debug)]
-#[allow(clippy::redundant_allocation)] // see https://github.com/n4r1b/ferrisetw/issues/72
 pub struct FileTrace {
     trace_handle: TraceHandle,
-    // CallbackData is
-    // * `Arc`ed, so that dropping a Trace while a callback is still running is not an issue
-    // * `Boxed`, so that the `UserTrace` can be moved around the stack (e.g. returned by a function) but the pointers to the `CallbackData` given to Windows ETW API stay valid
-    callback_data: Box<Arc<CallbackData>>,
+    // The Arc keeps the context address stable when the trace moves.
+    callback_data: Arc<CallbackData>,
 }
 
 /// Various parameters related to an ETL dump file
@@ -501,12 +492,11 @@ mod private {
 
     pub trait PrivateRealTimeTraceTrait: PrivateTraceTrait {
         const TRACE_KIND: TraceKind;
-        #[allow(clippy::redundant_allocation)] // Being Boxed is really important, let's keep the Box<...> in the function signature to make the intent clearer (see https://github.com/n4r1b/ferrisetw/issues/72)
         fn build(
             properties: EventTraceProperties,
             control_handle: ControlHandle,
             trace_handle: TraceHandle,
-            callback_data: Box<Arc<CallbackData>>,
+            callback_data: Arc<CallbackData>,
         ) -> Self;
         fn augmented_file_mode() -> u32;
         fn enable_flags(_providers: &[Provider]) -> u32;
@@ -528,7 +518,7 @@ impl private::PrivateRealTimeTraceTrait for UserTrace {
         properties: EventTraceProperties,
         control_handle: ControlHandle,
         trace_handle: TraceHandle,
-        callback_data: Box<Arc<CallbackData>>,
+        callback_data: Arc<CallbackData>,
     ) -> Self {
         UserTrace {
             properties,
@@ -564,7 +554,7 @@ impl private::PrivateRealTimeTraceTrait for KernelTrace {
         properties: EventTraceProperties,
         control_handle: ControlHandle,
         trace_handle: TraceHandle,
-        callback_data: Box<Arc<CallbackData>>,
+        callback_data: Arc<CallbackData>,
     ) -> Self {
         KernelTrace {
             properties,
@@ -606,10 +596,9 @@ impl private::PrivateTraceTrait for FileTrace {
 
 // Keep the raw handle fields for TraceTrait::trace_handle. Mark each completed operation so
 // Drop skips it, even if the second operation failed and still needs cleanup.
-#[allow(clippy::borrowed_box)]
 fn close_consumer(
     trace_handle: &mut TraceHandle,
-    callback_data: &Box<Arc<CallbackData>>,
+    callback_data: &Arc<CallbackData>,
 ) -> TraceResult<bool> {
     if trace_handle.Value == u64::MAX {
         return Ok(false);
@@ -618,11 +607,9 @@ fn close_consumer(
     trace_handle.Value = u64::MAX;
     Ok(pending)
 }
-
-#[allow(clippy::borrowed_box)]
 fn close_real_time_trace(
     trace_handle: &mut TraceHandle,
-    callback_data: &Box<Arc<CallbackData>>,
+    callback_data: &Arc<CallbackData>,
     control_handle: &mut ControlHandle,
     properties: &mut EventTraceProperties,
 ) -> TraceResult<bool> {
@@ -792,10 +779,10 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
 
         let stack_events = self.stack_events;
         let raw_timestamps = self.raw_timestamps;
-        let callback_data = Box::new(Arc::new(CallbackData::RealTime(self.rt_callback_data)));
+        let callback_data = Arc::new(CallbackData::RealTime(self.rt_callback_data));
         let startup = (|| -> Result<TraceHandle, EvntraceNativeError> {
             if T::TRACE_KIND == private::TraceKind::User {
-                if let CallbackData::RealTime(data) = callback_data.as_ref().as_ref() {
+                if let CallbackData::RealTime(data) = callback_data.as_ref() {
                     for prov in data.providers() {
                         enable_provider(control_handle, prov)?;
                         #[cfg(test)]
@@ -804,7 +791,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
                 }
             }
             if T::TRACE_KIND == private::TraceKind::Kernel {
-                if let CallbackData::RealTime(data) = callback_data.as_ref().as_ref() {
+                if let CallbackData::RealTime(data) = callback_data.as_ref() {
                     if let Some(group_mask) = kernel_group_mask(data.providers()) {
                         set_kernel_group_mask(control_handle, &group_mask)?;
                         #[cfg(test)]
@@ -891,7 +878,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
         let trace_wide_name = trace_name_to_wide(&self.name)?;
 
         let flags = self.rt_callback_data.provider_flags::<T>();
-        let callback_data = Box::new(Arc::new(CallbackData::RealTime(self.rt_callback_data)));
+        let callback_data = Arc::new(CallbackData::RealTime(self.rt_callback_data));
 
         // Prepare a wide version of the ETL dump file path
         let wide_etl_dump_file = match self.etl_dump_file {
@@ -1003,7 +990,7 @@ impl FileTraceBuilder {
         // Prepare a wide version of the source ETL file path
         let wide_etl_file_path = U16CString::from_os_str_truncate(self.etl_file_path.as_os_str());
 
-        let callback_data = Box::new(Arc::new(CallbackData::FromFile(self.callback_data)));
+        let callback_data = Arc::new(CallbackData::FromFile(self.callback_data));
         let trace_handle = open_trace(
             SubscriptionSource::FromFile(wide_etl_file_path),
             &callback_data,

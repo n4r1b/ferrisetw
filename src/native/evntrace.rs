@@ -142,10 +142,10 @@ mod startup_tests {
 
     #[test]
     fn failed_open_trace_removes_callback_context() {
-        let callback = Box::new(Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
+        let callback = Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
             crate::trace::TraceKind::User,
-        ))));
-        let context = Arc::as_ptr(callback.as_ref()) as *const c_void;
+        )));
+        let context = Arc::as_ptr(&callback) as *const c_void;
         let missing = U16CString::from_str(format!(
             "ferrisetw-missing-{}-{}.etl",
             std::process::id(),
@@ -155,7 +155,7 @@ mod startup_tests {
         let result = open_trace(SubscriptionSource::FromFile(missing), &callback);
         let still_registered = UNIQUE_VALID_CONTEXTS.is_valid(context);
         if still_registered {
-            UNIQUE_VALID_CONTEXTS.remove_context(callback.as_ref());
+            UNIQUE_VALID_CONTEXTS.remove_context(&callback);
         }
         assert!(matches!(result, Err(EvntraceNativeError::IoError(_))));
         assert!(
@@ -166,15 +166,15 @@ mod startup_tests {
 
     #[test]
     fn duplicate_open_does_not_remove_existing_context() {
-        let callback = Box::new(Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
+        let callback = Arc::new(CallbackData::RealTime(RealTimeCallbackData::new(
             crate::trace::TraceKind::User,
-        ))));
-        let context = Arc::as_ptr(callback.as_ref()) as *const c_void;
-        assert!(UNIQUE_VALID_CONTEXTS.insert(callback.as_ref()).is_ok());
+        )));
+        let context = Arc::as_ptr(&callback) as *const c_void;
+        assert!(UNIQUE_VALID_CONTEXTS.insert(&callback).is_ok());
         let missing = U16CString::from_str("ferrisetw-nonexistent.etl").unwrap();
         let result = open_trace(SubscriptionSource::FromFile(missing), &callback);
         let still_registered = UNIQUE_VALID_CONTEXTS.is_valid(context);
-        UNIQUE_VALID_CONTEXTS.remove_context(callback.as_ref());
+        UNIQUE_VALID_CONTEXTS.remove_context(&callback);
         assert!(matches!(result, Err(EvntraceNativeError::AlreadyExist)));
         assert!(
             still_registered,
@@ -395,18 +395,15 @@ where
 /// Subscribe to a started trace
 ///
 /// Microsoft calls this "opening" the trace (and this calls `OpenTraceW`)
-#[allow(clippy::borrowed_box)] // Being Boxed is really important, let's keep the Box<...> in the function signature to make the intent clearer
 pub(crate) fn open_trace(
     subscription_source: SubscriptionSource,
-    callback_data: &Box<Arc<CallbackData>>,
+    callback_data: &Arc<CallbackData>,
 ) -> EvntraceNativeResult<TraceHandle> {
     open_trace_with_mode(subscription_source, callback_data, false)
 }
-
-#[allow(clippy::borrowed_box)]
 pub(crate) fn open_trace_with_mode(
     subscription_source: SubscriptionSource,
-    callback_data: &Box<Arc<CallbackData>>,
+    callback_data: &Arc<CallbackData>,
     raw_timestamps: bool,
 ) -> EvntraceNativeResult<TraceHandle> {
     let mut log_file = EventTraceLogfile::create(
@@ -417,7 +414,7 @@ pub(crate) fn open_trace_with_mode(
     );
 
     let context = log_file.context_ptr();
-    if let Err(ContextError::AlreadyExist) = UNIQUE_VALID_CONTEXTS.insert(callback_data.as_ref()) {
+    if let Err(ContextError::AlreadyExist) = UNIQUE_VALID_CONTEXTS.insert(callback_data) {
         // That's probably possible to get multiple handles to the same trace, by opening them multiple times.
         // But that's left as a future TODO. Making things right and safe is difficult enough with a single opening of the trace already.
         return Err(EvntraceNativeError::AlreadyExist);
@@ -434,7 +431,7 @@ pub(crate) fn open_trace_with_mode(
 
     if filter_invalid_trace_handles(trace_handle).is_none() {
         let error = std::io::Error::last_os_error();
-        UNIQUE_VALID_CONTEXTS.remove_context(callback_data.as_ref());
+        UNIQUE_VALID_CONTEXTS.remove_context(callback_data);
         Err(EvntraceNativeError::IoError(error))
     } else {
         UNIQUE_VALID_CONTEXTS.associate_trace(context, trace_handle);
@@ -634,10 +631,9 @@ pub(crate) fn control_trace_by_name(
 /// In case ETW reports there are still events in the queue that are still to trigger callbacks, this returns Ok(true).<br/>
 /// If no further event callback will be invoked, this returns Ok(false)<br/>
 /// On error, this returns an `Err`
-#[allow(clippy::borrowed_box)] // Being Boxed is really important, let's keep the Box<...> in the function signature to make the intent clearer
 pub(crate) fn close_trace(
     trace_handle: TraceHandle,
-    callback_data: &Box<Arc<CallbackData>>,
+    callback_data: &Arc<CallbackData>,
 ) -> EvntraceNativeResult<bool> {
     match filter_invalid_trace_handles(trace_handle) {
         None => Err(EvntraceNativeError::InvalidHandle),
@@ -646,11 +642,11 @@ pub(crate) fn close_trace(
 
             match status {
                 Ok(()) => {
-                    UNIQUE_VALID_CONTEXTS.remove_context(callback_data.as_ref());
+                    UNIQUE_VALID_CONTEXTS.remove_context(callback_data);
                     Ok(false)
                 }
                 Err(err) if err.code() == ERROR_CTX_CLOSE_PENDING.to_hresult() => {
-                    UNIQUE_VALID_CONTEXTS.mark_close_pending(callback_data.as_ref());
+                    UNIQUE_VALID_CONTEXTS.mark_close_pending(callback_data);
                     Ok(true)
                 }
                 Err(err) => Err(EvntraceNativeError::IoError(
@@ -694,6 +690,25 @@ mod context_tests {
         (callback, handle)
     }
 
+    #[test]
+    fn registered_context_survives_owner_move_and_drop() {
+        let contexts = UniqueValidContexts::new();
+        let (callback, _) = registered_context(&contexts);
+        let context = Arc::as_ptr(&callback).cast();
+        let weak = Arc::downgrade(&callback);
+
+        let moved_owner = Some(callback);
+        drop(moved_owner);
+        let retained = contexts
+            .acquire(context)
+            .expect("registry owns the callback");
+        assert_eq!(Arc::as_ptr(&retained).cast(), context);
+
+        contexts.mark_close_pending(&retained);
+        assert!(!contexts.is_valid(context));
+        drop(retained);
+        assert!(weak.upgrade().is_none());
+    }
     #[test]
     fn processing_can_finish_before_the_handle_is_closed() {
         let contexts = UniqueValidContexts::new();

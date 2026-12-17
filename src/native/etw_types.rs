@@ -369,15 +369,13 @@ pub struct EventTraceLogfile<'callbackdata> {
 
 impl<'callbackdata> EventTraceLogfile<'callbackdata> {
     /// Create a new instance
-    #[allow(clippy::borrowed_box)] // Being Boxed is really important, let's keep the Box<...> in the function signature to make the intent clearer (see https://github.com/n4r1b/ferrisetw/issues/72)
     pub fn create(
-        callback_data: &'callbackdata Box<Arc<CallbackData>>,
+        callback_data: &'callbackdata Arc<CallbackData>,
         subscription_source: SubscriptionSource,
         callback: unsafe extern "system" fn(*mut Etw::EVENT_RECORD),
         raw_timestamps: bool,
     ) -> Self {
-        let not_really_mut_ptr =
-            Arc::as_ptr(callback_data.as_ref()) as *const c_void as *mut c_void; // The registry owns the Arc while Windows may invoke the callback.
+        let not_really_mut_ptr = Arc::as_ptr(callback_data) as *const c_void as *mut c_void; // The registry owns the Arc while Windows may invoke the callback.
 
         let native = Etw::EVENT_TRACE_LOGFILEW {
             Anonymous2: Etw::EVENT_TRACE_LOGFILEW_1 {
