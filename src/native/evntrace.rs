@@ -363,12 +363,11 @@ where
     let status = unsafe {
         // Safety:
         //  * first argument points to a valid and allocated address (this is an output and will be modified)
-        //  * second argument is a valid, null terminated widestring (note that it will be copied to the EventTraceProperties...from where it already comes. This will probably be overwritten by Windows, but heck.)
-        //  * third argument is a valid, allocated EVENT_TRACE_PROPERTIES (and will be mutated)
-        //  * Note: the string (that will be overwritten to itself) ends with a null widechar before the end of its buffer (see EventTraceProperties::new())
+        //  * the input name is a separate, NUL-terminated allocation
+        //  * properties points to the writable native header and its trailing strings
         Etw::StartTraceW(
             &mut control_handle,
-            PCWSTR::from_raw(properties.trace_name_array().as_ptr()),
+            PCWSTR::from_raw(trace_name.as_ptr()),
             properties.as_mut_ptr(),
         )
     }
@@ -585,6 +584,7 @@ pub(crate) fn control_trace(
     match filter_invalid_control_handle(control_handle) {
         None => Err(EvntraceNativeError::InvalidHandle),
         Some(handle) => {
+            properties.prepare_for_control();
             let result = unsafe {
                 // Safety:
                 //  * the trace handle is valid (by construction)
@@ -611,6 +611,7 @@ pub(crate) fn control_trace_by_name(
     trace_name: &U16CStr,
     control_code: Etw::EVENT_TRACE_CONTROL,
 ) -> windows::core::Result<()> {
+    properties.prepare_for_control();
     unsafe {
         // Safety:
         //  * depending on the control code, the `Properties` can be mutated. This is fine because properties is declared as `&mut` in this function, which means no other Rust function has a reference to it, and the mutation can only happen in the call to `ControlTraceW`, which returns immediately.

@@ -229,34 +229,26 @@ pub enum SubscriptionSource {
 
 /// Wrapper over an [EVENT_TRACE_PROPERTIES](https://docs.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties), and its allocated companion members
 ///
-/// The [EventTraceProperties] struct contains the information about a tracing session, this struct
-/// also needs two buffers right after it to hold the log file name and the session name. This struct
-/// provides the full definition of the properties plus the the allocation for both names
-#[repr(C)]
-#[derive(Clone, Copy)]
+/// A native properties header followed by its UTF-16 strings.
+/// The allocation remains stable when this wrapper is moved.
 pub struct EventTraceProperties {
-    etw_trace_properties: Etw::EVENT_TRACE_PROPERTIES,
-    /// The trace name to subscribe to
-    wide_trace_name: [u16; TRACE_NAME_MAX_CHARS + 1], // The +1 leaves space for the final null widechar.
-    /// The file name (if any) we store our events to
-    wide_etl_dump_file_path: [u16; TRACE_NAME_MAX_CHARS + 1], // The +1 leaves space for the final null widechar.
+    storage: Vec<u64>,
 }
+
+const _: () =
+    assert!(std::mem::align_of::<u64>() >= std::mem::align_of::<Etw::EVENT_TRACE_PROPERTIES>());
+pub(crate) const ETW_LOG_FILE_NAME_MAX_UNITS: usize = 1024;
+const CONTROL_NAME_CAPACITY: usize = 1025;
 
 impl std::fmt::Debug for EventTraceProperties {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
-        let name = U16CString::from_vec_truncate(self.wide_trace_name).to_string_lossy();
         f.debug_struct("EventTraceProperties")
-            .field("name", &name)
+            .field("name", &self.name())
             .finish()
     }
 }
 
 impl EventTraceProperties {
-    /// Create a new instance
-    ///
-    /// # Notes
-    /// `trace_name` is limited to 200 characters.<br/>
-    /// The path to the dump file is limited to 200 characters.
     pub(crate) fn new<T>(
         trace_name: &U16CStr,
         etl_dump_file: Option<(&U16CStr, DumpFileLoggingMode, Option<u32>)>,
@@ -267,90 +259,146 @@ impl EventTraceProperties {
     where
         T: RealTimeTraceTrait,
     {
-        let mut etw_trace_properties = Etw::EVENT_TRACE_PROPERTIES::default();
-
-        etw_trace_properties.Wnode.BufferSize = std::mem::size_of::<EventTraceProperties>() as u32;
-        etw_trace_properties.Wnode.Guid = T::trace_guid();
-        etw_trace_properties.Wnode.Flags = Etw::WNODE_FLAG_TRACED_GUID;
-        etw_trace_properties.Wnode.ClientContext = clock_type as u32;
-        etw_trace_properties.BufferSize = trace_properties.buffer_size;
-        etw_trace_properties.MinimumBuffers = trace_properties.min_buffer;
-        etw_trace_properties.MaximumBuffers = trace_properties.max_buffer;
-        etw_trace_properties.FlushTimer = trace_properties
+        let mut header = Etw::EVENT_TRACE_PROPERTIES::default();
+        header.Wnode.Guid = T::trace_guid();
+        header.Wnode.Flags = Etw::WNODE_FLAG_TRACED_GUID;
+        header.Wnode.ClientContext = clock_type as u32;
+        header.BufferSize = trace_properties.buffer_size;
+        header.MinimumBuffers = trace_properties.min_buffer;
+        header.MaximumBuffers = trace_properties.max_buffer;
+        header.FlushTimer = trace_properties
             .flush_timer
             .as_secs()
-            .clamp(1, u32::MAX as u64) as u32; // See https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties
-
-        if !trace_properties.log_file_mode.is_empty() {
-            etw_trace_properties.LogFileMode = trace_properties.log_file_mode.bits();
+            .clamp(1, u32::MAX as u64) as u32;
+        header.LogFileMode = if !trace_properties.log_file_mode.is_empty() {
+            trace_properties.log_file_mode.bits()
         } else {
-            etw_trace_properties.LogFileMode = (LoggingMode::EVENT_TRACE_REAL_TIME_MODE
+            (LoggingMode::EVENT_TRACE_REAL_TIME_MODE
                 | LoggingMode::EVENT_TRACE_NO_PER_PROCESSOR_BUFFERING)
                 .bits()
-        }
-
-        etw_trace_properties.LogFileMode |= T::augmented_file_mode();
-        etw_trace_properties.EnableFlags = enable_flags;
-
-        let mut s = Self {
-            etw_trace_properties,
-            wide_trace_name: [0u16; TRACE_NAME_MAX_CHARS + 1],
-            wide_etl_dump_file_path: [0u16; TRACE_NAME_MAX_CHARS + 1],
         };
-
-        // https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties#remarks
-        // > You do not copy the session name to the offset. The StartTrace function copies the name for you.
-        //
-        // Let's do it anyway, even though that's not required
-        let name_len = trace_name.len().min(TRACE_NAME_MAX_CHARS);
-        s.wide_trace_name[..name_len].copy_from_slice(&trace_name.as_slice()[..name_len]);
-        s.etw_trace_properties.LoggerNameOffset =
-            offset_of!(EventTraceProperties, wide_trace_name) as u32;
-
-        // Also populate the file name, if any
-        match etl_dump_file {
-            None => {
-                // Here, we do not want to dump events to a file
-                // > If you do not want to log events to a log file (for example, if you specify EVENT_TRACE_REAL_TIME_MODE only), set LogFileNameOffset to 0.
-                // (https://learn.microsoft.com/en-us/windows/win32/api/evntrace/ns-evntrace-event_trace_properties)
-                s.etw_trace_properties.LogFileNameOffset = 0;
+        header.LogFileMode |= T::augmented_file_mode();
+        header.EnableFlags = enable_flags;
+        let path = etl_dump_file.map(|(path, mode, max_size)| {
+            header.LogFileMode |= mode.bits();
+            if let Some(max_size) = max_size {
+                header.MaximumFileSize = max_size;
             }
-            Some((path, file_mode, max_size)) => {
-                // Set the file path, and set the dump-file-related flags
-                let path_len = path.len().min(TRACE_NAME_MAX_CHARS);
-                s.wide_etl_dump_file_path[..path_len].copy_from_slice(&path.as_slice()[..path_len]);
-                s.etw_trace_properties.LogFileNameOffset =
-                    offset_of!(EventTraceProperties, wide_etl_dump_file_path) as u32;
+            path
+        });
+        // ETW may append a process ID or sequence number to these file names.
+        let path_capacity = path.map_or(0, |p| {
+            if header.LogFileMode
+                & (Etw::EVENT_TRACE_PRIVATE_LOGGER_MODE | Etw::EVENT_TRACE_FILE_MODE_NEWFILE)
+                != 0
+            {
+                CONTROL_NAME_CAPACITY
+            } else {
+                p.len() + 1
+            }
+        });
+        Self::allocate(
+            header,
+            trace_name.as_slice_with_nul(),
+            path.map(U16CStr::as_slice_with_nul),
+            trace_name.len() + 1,
+            path_capacity,
+        )
+    }
 
-                s.etw_trace_properties.LogFileMode |= file_mode.bits();
-                if let Some(max_file_size) = max_size {
-                    s.etw_trace_properties.MaximumFileSize = max_file_size;
-                }
+    fn allocate(
+        mut header: Etw::EVENT_TRACE_PROPERTIES,
+        name: &[u16],
+        path: Option<&[u16]>,
+        name_capacity: usize,
+        path_capacity: usize,
+    ) -> Self {
+        let header_bytes = std::mem::size_of::<Etw::EVENT_TRACE_PROPERTIES>();
+        let name_offset = header_bytes;
+        let path_offset = name_offset + name_capacity * 2;
+        let bytes = path_offset + path_capacity * 2;
+        let mut storage = vec![0u64; bytes.div_ceil(std::mem::size_of::<u64>())];
+        header.Wnode.BufferSize = (storage.len() * std::mem::size_of::<u64>()) as u32;
+        header.LoggerNameOffset = name_offset as u32;
+        header.LogFileNameOffset = if path_capacity == 0 {
+            0
+        } else {
+            path_offset as u32
+        };
+        // Safety: the allocation is aligned for the header, fully initialized, and has room
+        // for the header and both bounded, NUL-terminated UTF-16 strings.
+        unsafe {
+            let base = storage.as_mut_ptr().cast::<u8>();
+            base.cast::<Etw::EVENT_TRACE_PROPERTIES>().write(header);
+            std::ptr::copy_nonoverlapping(
+                name.as_ptr(),
+                base.add(name_offset).cast::<u16>(),
+                name.len(),
+            );
+            if let Some(path) = path {
+                std::ptr::copy_nonoverlapping(
+                    path.as_ptr(),
+                    base.add(path_offset).cast::<u16>(),
+                    path.len(),
+                );
             }
         }
-
-        s
+        Self { storage }
     }
 
-    /// Gets a pointer to the wrapped [Etw::EVENT_TRACE_PROPERTIES]
-    ///
-    /// # Safety
-    ///
-    /// The API enforces this points to an allocated, valid `EVENT_TRACE_PROPERTIES` instance.
-    /// As evey other mutable raw pointer, you should not use it in case someone else is keeping a reference to this object.
-    ///
-    /// Note that `OpenTraceA` **will** modify its content on output.
+    fn header(&self) -> &Etw::EVENT_TRACE_PROPERTIES {
+        // Safety: allocate initializes the aligned header at the start of storage.
+        unsafe { &*self.storage.as_ptr().cast::<Etw::EVENT_TRACE_PROPERTIES>() }
+    }
+
+    fn wide_at(&self, offset: u32) -> Option<&[u16]> {
+        let offset = offset as usize;
+        let bytes = self.storage.len() * std::mem::size_of::<u64>();
+        if offset < std::mem::size_of::<Etw::EVENT_TRACE_PROPERTIES>()
+            || offset >= bytes
+            || offset & 1 != 0
+        {
+            return None;
+        }
+        // Safety: the offset is aligned for u16 and lies in the initialized allocation.
+        let units = unsafe {
+            std::slice::from_raw_parts(
+                self.storage.as_ptr().cast::<u8>().add(offset).cast::<u16>(),
+                (bytes - offset) / 2,
+            )
+        };
+        let end = units.iter().position(|&unit| unit == 0)?;
+        Some(&units[..=end])
+    }
+
+    /// ControlTrace may return both names, including a file name unknown to the caller.
+    pub(crate) fn prepare_for_control(&mut self) {
+        let header = *self.header();
+        let name = self.wide_at(header.LoggerNameOffset).unwrap_or(&[0]);
+        let path = self.wide_at(header.LogFileNameOffset).unwrap_or(&[0]);
+        // ETW documents a maximum of 1024 characters for each name.
+        let name = &name[..name.len().min(CONTROL_NAME_CAPACITY)];
+        let path = &path[..path.len().min(CONTROL_NAME_CAPACITY)];
+        let replacement = Self::allocate(
+            header,
+            name,
+            Some(path),
+            CONTROL_NAME_CAPACITY,
+            CONTROL_NAME_CAPACITY,
+        );
+        *self = replacement;
+    }
+
+    /// Return the native header pointer for a synchronous ETW call.
     pub unsafe fn as_mut_ptr(&mut self) -> *mut Etw::EVENT_TRACE_PROPERTIES {
-        &mut self.etw_trace_properties as *mut Etw::EVENT_TRACE_PROPERTIES
+        self.storage.as_mut_ptr().cast()
     }
 
-    pub fn trace_name_array(&self) -> &[u16] {
-        &self.wide_trace_name
-    }
     pub fn name(&self) -> OsString {
-        widestring::U16CStr::from_slice_truncate(&self.wide_trace_name)
-            .map(|ws| ws.to_os_string())
-            .unwrap_or_else(|_| OsString::from("<invalid name>"))
+        self.wide_at(self.header().LoggerNameOffset)
+            .and_then(|units| U16CStr::from_slice_truncate(units).ok())
+            .map(|name| name.to_os_string())
+            .unwrap_or_else(|| OsString::from("<invalid name>"))
     }
 }
 
@@ -549,6 +597,85 @@ impl PERFINFO_GROUPMASK {
 }
 
 #[cfg(test)]
+mod properties_buffer_test {
+    use super::*;
+    use crate::trace::UserTrace;
+
+    #[test]
+    fn short_realtime_session_does_not_reserve_two_fixed_names() {
+        let name = U16CString::from_str("short").unwrap();
+        let properties = EventTraceProperties::new::<UserTrace>(
+            &name,
+            None,
+            &TraceProperties::default(),
+            ClockType::default(),
+            Etw::EVENT_TRACE_FLAG::default(),
+        );
+        let header = properties.header();
+        assert_eq!(header.LogFileNameOffset, 0);
+        assert_eq!(
+            properties.wide_at(header.LoggerNameOffset),
+            Some(name.as_slice_with_nul())
+        );
+        assert!(
+            (header.Wnode.BufferSize as usize)
+                < std::mem::size_of::<Etw::EVENT_TRACE_PROPERTIES>() + 64
+        );
+    }
+
+    #[test]
+    fn long_unicode_file_name_survives_control_buffer_preparation() {
+        let name = U16CString::from_str("session").unwrap();
+        let path = U16CString::from_str(format!("C:\\{}-😀.etl", "a".repeat(240))).unwrap();
+        let mut properties = EventTraceProperties::new::<UserTrace>(
+            &name,
+            Some((&path, DumpFileLoggingMode::empty(), None)),
+            &TraceProperties::default(),
+            ClockType::default(),
+            Etw::EVENT_TRACE_FLAG::default(),
+        );
+        for _ in 0..2 {
+            let header = properties.header();
+            assert!(header.LogFileNameOffset > header.LoggerNameOffset);
+            assert_eq!(
+                properties.wide_at(header.LoggerNameOffset),
+                Some(name.as_slice_with_nul())
+            );
+            assert_eq!(
+                properties.wide_at(header.LogFileNameOffset),
+                Some(path.as_slice_with_nul())
+            );
+            properties.prepare_for_control();
+        }
+    }
+    #[test]
+    fn file_mode_reserves_space_for_etw_filename_suffix() {
+        let name = U16CString::from_str("session").unwrap();
+        let path = U16CString::from_str("C:\\trace%d.etl").unwrap();
+        let properties = EventTraceProperties::new::<UserTrace>(
+            &name,
+            Some((
+                &path,
+                DumpFileLoggingMode::EVENT_TRACE_FILE_MODE_NEWFILE,
+                Some(1),
+            )),
+            &TraceProperties::default(),
+            ClockType::default(),
+            Etw::EVENT_TRACE_FLAG::default(),
+        );
+        let header = properties.header();
+        assert!(
+            header.Wnode.BufferSize as usize
+                >= header.LogFileNameOffset as usize + CONTROL_NAME_CAPACITY * 2
+        );
+        assert_eq!(
+            properties.wide_at(header.LogFileNameOffset),
+            Some(path.as_slice_with_nul())
+        );
+    }
+}
+
+#[cfg(test)]
 mod clock_type_test {
     use super::*;
     use crate::trace::UserTrace;
@@ -571,7 +698,8 @@ mod clock_type_test {
             );
 
             assert_eq!(
-                properties.etw_trace_properties.Wnode.ClientContext, client_context,
+                properties.header().Wnode.ClientContext,
+                client_context,
                 "clock type: {clock_type:?}"
             );
         }
