@@ -94,6 +94,20 @@ fn trace_name_to_wide(name: &str) -> TraceResult<U16CString> {
     U16CString::from_str(name).map_err(|_| TraceError::InvalidTraceName)
 }
 
+fn dump_path_to_wide(path: &std::path::Path) -> TraceResult<U16CString> {
+    let invalid = || {
+        TraceError::EtwNativeError(EvntraceNativeError::IoError(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "ETL path must contain no NUL and fit in 1024 UTF-16 units",
+        )))
+    };
+    let wide = U16CString::from_os_str(path.as_os_str()).map_err(|_| invalid())?;
+    if wide.len() > crate::native::etw_types::ETW_LOG_FILE_NAME_MAX_UNITS {
+        return Err(invalid());
+    }
+    Ok(wide)
+}
+
 /// Returns the names of currently running ETW sessions visible to the calling process.
 ///
 /// This is a point-in-time snapshot: sessions can start or stop immediately after the query. The
@@ -743,9 +757,6 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
             )));
         }
         let trace_wide_name = trace_name_to_wide(&self.name)?;
-        if self.stop_if_exist {
-            stop_trace_by_name(&self.name)?;
-        }
 
         // Prepare a wide version of the ETL dump file path
         let wide_etl_dump_file = match self.etl_dump_file {
@@ -754,18 +765,12 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
                 file_path,
                 file_logging_mode,
                 max_size,
-            }) => {
-                let wide_path = U16CString::from_os_str_truncate(file_path.as_os_str());
-                let mut wide_path_vec = wide_path.into_vec();
-                wide_path_vec.truncate(crate::native::etw_types::TRACE_NAME_MAX_CHARS);
-                Some((
-                    U16CString::from_vec_truncate(wide_path_vec),
-                    file_logging_mode,
-                    max_size,
-                ))
-            }
+            }) => Some((dump_path_to_wide(&file_path)?, file_logging_mode, max_size)),
         };
 
+        if self.stop_if_exist {
+            stop_trace_by_name(&self.name)?;
+        }
         let flags = self.rt_callback_data.provider_flags::<T>();
         let (mut full_properties, control_handle) = start_trace::<T>(
             &trace_wide_name,
@@ -887,16 +892,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
                 file_path,
                 file_logging_mode,
                 max_size,
-            }) => {
-                let wide_path = U16CString::from_os_str_truncate(file_path.as_os_str());
-                let mut wide_path_vec = wide_path.into_vec();
-                wide_path_vec.truncate(crate::native::etw_types::TRACE_NAME_MAX_CHARS);
-                Some((
-                    U16CString::from_vec_truncate(wide_path_vec),
-                    file_logging_mode,
-                    max_size,
-                ))
-            }
+            }) => Some((dump_path_to_wide(&file_path)?, file_logging_mode, max_size)),
         };
 
         let trace_handle = open_trace(
@@ -1106,6 +1102,14 @@ mod test {
 
     use crate::provider::kernel_providers;
 
+    #[test]
+    fn etl_path_validation_counts_utf16_units_and_rejects_nul() {
+        let boundary = "😀".repeat(512);
+        assert!(dump_path_to_wide(std::path::Path::new(&boundary)).is_ok());
+        let too_long = format!("{boundary}a");
+        assert!(dump_path_to_wide(std::path::Path::new(&too_long)).is_err());
+        assert!(dump_path_to_wide(std::path::Path::new("bad\0path")).is_err());
+    }
     #[test]
     fn system_time_clock_is_reported_by_kernel_session_and_receives_event() {
         struct TemporaryLibrary {
