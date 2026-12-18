@@ -438,6 +438,16 @@ pub(crate) fn open_trace_with_mode(
     }
 }
 
+fn provider_status(status: windows::Win32::Foundation::WIN32_ERROR) -> EvntraceNativeResult<()> {
+    if status == ERROR_SUCCESS {
+        Ok(())
+    } else {
+        Err(EvntraceNativeError::IoError(
+            std::io::Error::from_raw_os_error(status.0 as i32),
+        ))
+    }
+}
+
 /// Attach a provider to a trace
 pub(crate) fn enable_provider(
     control_handle: ControlHandle,
@@ -458,7 +468,7 @@ pub(crate) fn enable_provider(
                 &owned_event_filter_descriptors,
             );
 
-            let res = unsafe {
+            let status = unsafe {
                 Etw::EnableTraceEx2(
                     handle,
                     &provider.guid() as *const GUID,
@@ -469,12 +479,46 @@ pub(crate) fn enable_provider(
                     0,
                     Some(parameters.as_ptr()),
                 )
-            }
-            .ok();
+            };
+            provider_status(status)
+        }
+    }
+}
 
-            res.map_err(|err| {
-                EvntraceNativeError::IoError(std::io::Error::from_raw_os_error(err.code().0))
-            })
+/// Remove a provider from a session owned by this controller.
+pub(crate) fn disable_provider(
+    control_handle: ControlHandle,
+    guid: GUID,
+) -> EvntraceNativeResult<()> {
+    let handle =
+        filter_invalid_control_handle(control_handle).ok_or(EvntraceNativeError::InvalidHandle)?;
+    // Safety: the handle is valid and guid remains live for this synchronous call.
+    let status = unsafe {
+        Etw::EnableTraceEx2(
+            handle,
+            &guid,
+            Etw::EVENT_CONTROL_CODE_DISABLE_PROVIDER.0,
+            0,
+            0,
+            0,
+            0,
+            None,
+        )
+    };
+    provider_status(status)
+}
+
+#[cfg(test)]
+mod provider_status_tests {
+    use super::*;
+    use windows::Win32::Foundation::WIN32_ERROR;
+
+    #[test]
+    fn provider_errors_preserve_the_win32_code() {
+        assert!(provider_status(ERROR_SUCCESS).is_ok());
+        match provider_status(WIN32_ERROR(5)) {
+            Err(EvntraceNativeError::IoError(error)) => assert_eq!(error.raw_os_error(), Some(5)),
+            other => panic!("unexpected status: {:?}", other),
         }
     }
 }

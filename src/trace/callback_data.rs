@@ -1,7 +1,7 @@
 use std::any::Any;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 use windows::core::GUID;
 use windows::Win32::System::Diagnostics::Etw;
@@ -111,12 +111,18 @@ pub enum CallbackData {
     FromFile(CallbackDataFromFile),
 }
 
+#[derive(Debug, Default)]
+struct ProviderRegistry {
+    entries: Vec<(usize, Arc<Provider>)>,
+    next_index: usize,
+}
+
 pub struct RealTimeCallbackData {
     /// Represents how many events have been handled so far
     events_handled: AtomicUsize,
     schema_locator: SchemaLocator,
     /// List of Providers associated with the Trace. This also owns the callback closures and their state
-    providers: Vec<Provider>,
+    providers: RwLock<ProviderRegistry>,
     callbacks: RwLock<Vec<CallbackSlot>>,
     pub(crate) isolate_callback_panics: bool,
     failures: CallbackFailures,
@@ -181,7 +187,7 @@ impl RealTimeCallbackData {
         Self {
             events_handled: AtomicUsize::new(0),
             schema_locator: SchemaLocator::new(),
-            providers: Vec::new(),
+            providers: RwLock::new(ProviderRegistry::default()),
             callbacks: RwLock::new(Vec::new()),
             isolate_callback_panics: false,
             failures: CallbackFailures::default(),
@@ -196,11 +202,80 @@ impl RealTimeCallbackData {
     }
 
     pub fn add_provider(&mut self, provider: Provider) {
-        self.providers.push(provider)
+        let registry = self
+            .providers
+            .get_mut()
+            .unwrap_or_else(PoisonError::into_inner);
+        let index = registry.next_index;
+        registry.next_index += 1;
+        registry.entries.push((index, Arc::new(provider)));
     }
 
-    pub fn providers(&self) -> &[Provider] {
-        &self.providers
+    pub fn providers(&self) -> Vec<Arc<Provider>> {
+        self.providers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .iter()
+            .map(|(_, provider)| Arc::clone(provider))
+            .collect()
+    }
+
+    /// Reserve a stable callback index before changing the native session.
+    pub(crate) fn reserve_provider_index(&self, guid: GUID) -> Option<usize> {
+        let mut registry = self
+            .providers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner);
+        if registry
+            .entries
+            .iter()
+            .any(|(_, provider)| provider.guid() == guid)
+        {
+            return None;
+        }
+        let index = registry.next_index;
+        registry.next_index = index.checked_add(1)?;
+        Some(index)
+    }
+
+    pub(crate) fn insert_provider(&self, index: usize, provider: Provider) -> Arc<Provider> {
+        let provider = Arc::new(provider);
+        self.providers
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .push((index, Arc::clone(&provider)));
+        provider
+    }
+    pub(crate) fn has_provider(&self, guid: GUID) -> bool {
+        self.providers
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .iter()
+            .any(|(_, provider)| provider.guid() == guid)
+    }
+
+    pub(crate) fn remove_provider(&self, guid: GUID) {
+        // Drop callback captures after releasing the registry lock.
+        let removed = {
+            let mut registry = self
+                .providers
+                .write()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut removed = Vec::new();
+            let mut index = 0;
+            while index < registry.entries.len() {
+                if registry.entries[index].1.guid() == guid {
+                    removed.push(registry.entries.remove(index));
+                } else {
+                    index += 1;
+                }
+            }
+            removed
+        };
+        drop(removed);
     }
 
     /// How many events have been handled since this instance was created
@@ -209,7 +284,7 @@ impl RealTimeCallbackData {
     }
 
     pub fn provider_flags<T: RealTimeTraceTrait>(&self) -> Etw::EVENT_TRACE_FLAG {
-        Etw::EVENT_TRACE_FLAG(T::enable_flags(&self.providers))
+        Etw::EVENT_TRACE_FLAG(T::enable_flags(self.providers().iter().map(Arc::as_ref)))
     }
 
     pub fn on_event(&self, record: &EventRecord) {
@@ -252,22 +327,37 @@ impl RealTimeCallbackData {
             None
         };
 
+        // Keep the common single-provider case on the stack. Release the registry
+        // lock before invoking user callbacks, including when several providers match.
+        let (first, remaining) = {
+            let registry = self
+                .providers
+                .read()
+                .unwrap_or_else(PoisonError::into_inner);
+            let mut matching = registry
+                .entries
+                .iter()
+                .filter(|(_, provider)| {
+                    provider.guid() == header_guid || Some(provider.guid()) == schema_guid
+                })
+                .map(|(index, provider)| (*index, Arc::clone(provider)));
+            let first = matching.next();
+            (first, matching.collect::<Vec<_>>())
+        };
         let mut failures = Vec::new();
-        for (provider_index, prov) in self.providers.iter().enumerate() {
-            if prov.guid() == header_guid || Some(prov.guid()) == schema_guid {
-                failures.extend(
-                    prov.on_event(record, &self.schema_locator, self.isolate_callback_panics)
-                        .into_iter()
-                        .map(|(callback_index, payload)| {
-                            let source = CallbackSource::Provider {
-                                provider_index,
-                                provider_guid: prov.guid(),
-                                callback_index,
-                            };
-                            (callback_failure(record, source), payload)
-                        }),
-                );
-            }
+        for (provider_index, prov) in first.into_iter().chain(remaining) {
+            failures.extend(
+                prov.on_event(record, &self.schema_locator, self.isolate_callback_panics)
+                    .into_iter()
+                    .map(|(callback_index, payload)| {
+                        let source = CallbackSource::Provider {
+                            provider_index,
+                            provider_guid: prov.guid(),
+                            callback_index,
+                        };
+                        (callback_failure(record, source), payload)
+                    }),
+            );
         }
         failures
     }
@@ -369,6 +459,60 @@ mod tests {
 
     fn no_lookup(_: &EventRecord) -> Option<GUID> {
         panic!("the schema must not be looked up for this event")
+    }
+
+    #[test]
+    fn removing_provider_does_not_invalidate_an_active_callback() {
+        let entered = Arc::new(std::sync::Barrier::new(2));
+        let released = Arc::new(std::sync::Barrier::new(2));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut data = RealTimeCallbackData::new(TraceKind::User);
+        let (entry, release, count) = (entered.clone(), released.clone(), calls.clone());
+        data.add_provider(
+            Provider::by_guid(PROVIDER_A)
+                .add_callback(move |_, _| {
+                    count.fetch_add(1, Ordering::Relaxed);
+                    entry.wait();
+                    release.wait();
+                })
+                .build(),
+        );
+        let data = Arc::new(data);
+        let worker = data.clone();
+        let thread =
+            std::thread::spawn(move || worker.on_event(&record(PROVIDER_A, HEADER_64_BIT)));
+        entered.wait();
+        data.remove_provider(PROVIDER_A);
+        assert!(!data.has_provider(PROVIDER_A));
+        released.wait();
+        thread.join().unwrap();
+        data.on_event(&record(PROVIDER_A, HEADER_64_BIT));
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn provider_indices_are_not_reused_after_removal() {
+        let mut data = RealTimeCallbackData::new(TraceKind::User);
+        data.isolate_callback_panics = true;
+        data.add_provider(Provider::by_guid(PROVIDER_A).build());
+        data.add_provider(
+            Provider::by_guid(PROVIDER_B)
+                .add_callback(|_, _| panic!("test"))
+                .build(),
+        );
+        data.remove_provider(PROVIDER_A);
+        let index = data.reserve_provider_index(PROVIDER_A).unwrap();
+        assert_eq!(index, 2);
+        data.insert_provider(index, Provider::by_guid(PROVIDER_A).build());
+        data.on_event(&record(PROVIDER_B, HEADER_64_BIT));
+        assert!(matches!(
+            data.take_callback_failures()[0].source,
+            CallbackSource::Provider {
+                provider_index: 1,
+                ..
+            }
+        ));
+        assert!(data.reserve_provider_index(PROVIDER_A).is_none());
     }
 
     #[test]
