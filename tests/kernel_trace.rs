@@ -35,7 +35,7 @@ fn kernel_trace_tests() {
 
 fn create_simple_kernel_trace_trace(notifier: StatusNotifier) -> KernelTrace {
     println!("We are process {}", std::process::id());
-    let our_process_only = EventFilter::ByPids(vec![std::process::id() as _]);
+    let our_process_only = EventFilter::ByProcessIds(vec![std::process::id()]);
 
     let kernel_provider = Provider::kernel(&kernel_providers::IMAGE_LOAD_PROVIDER)
         .add_filter(our_process_only)
@@ -44,11 +44,6 @@ fn create_simple_kernel_trace_trace(notifier: StatusNotifier) -> KernelTrace {
                 let schema = schema_locator.event_schema(record).unwrap();
                 let parser = Parser::create(record, &schema);
 
-                // By-PID filters are not working (yet?)
-                // See See https://github.com/n4r1b/ferrisetw/issues/51
-                // if has_seen_other_pid(record) {
-                //     notifier2.notify_failure();
-                // }
                 if has_seen_dll_load(record, &parser) {
                     notifier.notify_success();
                 }

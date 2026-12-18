@@ -459,8 +459,15 @@ pub(crate) fn enable_provider(
             let owned_event_filter_descriptors: Vec<EventFilterDescriptor> = provider
                 .filters()
                 .iter()
-                .filter_map(|filter| filter.to_event_filter_descriptor().ok()) // Silently ignoring invalid filters (basically, empty ones)
-                .collect();
+                .map(|filter| {
+                    filter.to_event_filter_descriptor().map_err(|error| {
+                        EvntraceNativeError::IoError(std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            format!("invalid ETW event filter: {error}"),
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
 
             let parameters = EnableTraceParameters::create(
                 provider.guid(),

@@ -173,6 +173,15 @@ impl Provider {
         &self.filters
     }
 
+    /// Match the event-header PID for kernel trace callback delivery.
+    pub(crate) fn matches_kernel_process_id(&self, process_id: u32) -> bool {
+        self.filters.iter().all(|filter| match filter {
+            EventFilter::ByPids(pids) => pids.iter().any(|pid| u32::from(*pid) == process_id),
+            EventFilter::ByProcessIds(pids) => pids.contains(&process_id),
+            EventFilter::ByEventIds(_) => true,
+        })
+    }
+
     pub(crate) fn on_event(
         &self,
         record: &EventRecord,

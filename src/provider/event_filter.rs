@@ -14,12 +14,20 @@ use windows::Win32::System::Diagnostics::Etw::{
 /// Some filters are not effective prior to Windows 8.1 ([source](https://learn.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor#remarks))
 #[derive(Debug)]
 pub enum EventFilter {
-    /// Filter by PID.
-    /// This is only effective on kernel mode logger session.
-    /// TODO: even for `KernelTrace`, this does not seem to work.
-    ///       Maybe there's a distinction between "a trace run in kernel-mode" and a "System trace"?
-    ///       See <https://github.com/n4r1b/ferrisetw/issues/51>
+    /// Filter by PID. Prefer [`Self::ByProcessIds`] for full 32-bit Windows PIDs.
+    ///
+    /// For a `KernelTrace`, filtering occurs at callback delivery using the event header's
+    /// ProcessId. This does not reduce ETW collection, and the header may identify the
+    /// emitting process rather than a process described in the payload. Separate PID
+    /// filters are combined with AND. Trace-wide callbacks still receive all events.
+    ///
+    /// For a `UserTrace`, Windows applies a provider scope filter when enabling the provider.
+    /// Windows supports at most eight PIDs in a native filter. Invalid filters
+    /// cause provider enablement to fail.
     ByPids(Vec<u16>),
+    /// PID filter with full-width Windows process IDs. See [`Self::ByPids`] for
+    /// the different kernel and user trace semantics.
+    ByProcessIds(Vec<u32>),
     /// Filter by ETW Event ID.
     ByEventIds(Vec<u16>),
     // TODO: see https://docs.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor
@@ -33,6 +41,9 @@ impl EventFilter {
     pub fn to_event_filter_descriptor(&self) -> Result<EventFilterDescriptor, Box<dyn Error>> {
         match self {
             EventFilter::ByPids(pids) => EventFilterDescriptor::try_new_by_process_ids(pids),
+            EventFilter::ByProcessIds(pids) => {
+                EventFilterDescriptor::try_new_by_u32_process_ids(pids)
+            }
             EventFilter::ByEventIds(ids) => EventFilterDescriptor::try_new_by_event_ids(ids),
         }
     }
@@ -118,36 +129,22 @@ impl EventFilterDescriptor {
     ///
     /// Returns an `Err` in case the allocation failed, or if either zero or too many filter items were given
     pub fn try_new_by_process_ids(pids: &[u16]) -> Result<Self, Box<dyn Error>> {
+        let pids: Vec<u32> = pids.iter().copied().map(u32::from).collect();
+        Self::try_new_by_u32_process_ids(&pids)
+    }
+
+    /// Build a PID descriptor using Windows' 32-bit process IDs.
+    pub fn try_new_by_u32_process_ids(pids: &[u32]) -> Result<Self, Box<dyn Error>> {
         if pids.len() > MAX_EVENT_FILTER_PID_COUNT as usize {
-            // See https://docs.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor
             return Err("Too many PIDs are filtered".into());
         }
-
-        let data_size = std::mem::size_of_val(pids); // PIDs are WORD, i.e. 16bits
-
-        let mut s = Self::try_new::<u16>(data_size)?;
-        s.ty = EVENT_FILTER_TYPE_PID;
-
-        if pids.is_empty() {
-            s.data = std::ptr::null_mut();
-        } else {
-            let mut p = s.data.cast::<u16>();
-            for pid in pids {
-                unsafe {
-                    *p = *pid;
-                };
-
-                p = unsafe {
-                    // Safety:
-                    // * both the starting and resulting pointer are within the same allocated object
-                    //   (except for the very last item, but that will not be written to)
-                    // * thus, the offset is smaller than an isize
-                    p.offset(1)
-                };
-            }
+        let mut descriptor = Self::try_new::<u32>(std::mem::size_of_val(pids))?;
+        descriptor.ty = EVENT_FILTER_TYPE_PID;
+        // Safety: the allocation has the size and alignment of the nonempty u32 slice.
+        unsafe {
+            std::ptr::copy_nonoverlapping(pids.as_ptr(), descriptor.data.cast::<u32>(), pids.len());
         }
-
-        Ok(s)
+        Ok(descriptor)
     }
 
     /// Returns the EVENT_FILTER_DESCRIPTOR from this [`EventFilterDescriptor`]
@@ -173,5 +170,35 @@ impl Drop for EventFilterDescriptor {
             // * layout is th one that was used to allocate that block of memory
             std::alloc::dealloc(self.data, self.layout);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pid_descriptor_uses_dwords_without_truncation() {
+        let descriptor = EventFilter::ByProcessIds(vec![42, 70_000])
+            .to_event_filter_descriptor()
+            .expect("valid PID descriptor");
+        let raw = descriptor.as_event_filter_descriptor();
+        assert_eq!(raw.Type, EVENT_FILTER_TYPE_PID);
+        assert_eq!(raw.Size, 8);
+        // Safety: the descriptor owns an aligned allocation containing two initialized u32s.
+        let pids = unsafe { std::slice::from_raw_parts(descriptor.data.cast::<u32>(), 2) };
+        assert_eq!(pids, [42, 70_000]);
+        let legacy = EventFilter::ByPids(vec![42])
+            .to_event_filter_descriptor()
+            .expect("valid legacy PID descriptor");
+        assert_eq!(legacy.as_event_filter_descriptor().Size, 4);
+        assert!(EventFilter::ByProcessIds(vec![])
+            .to_event_filter_descriptor()
+            .is_err());
+        assert!(
+            EventFilter::ByProcessIds(vec![1; MAX_EVENT_FILTER_PID_COUNT as usize + 1])
+                .to_event_filter_descriptor()
+                .is_err()
+        );
     }
 }
