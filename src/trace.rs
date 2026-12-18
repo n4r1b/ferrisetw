@@ -385,6 +385,27 @@ pub struct FileTraceBuilder {
     callback_data: CallbackDataFromFile,
 }
 
+fn register_running_provider(
+    data: &RealTimeCallbackData,
+    provider: Provider,
+    enable: impl FnOnce(&Provider) -> Result<(), EvntraceNativeError>,
+) -> TraceResult<()> {
+    let guid = provider.guid();
+    let index = data.reserve_provider_index(guid).ok_or_else(|| {
+        TraceError::EtwNativeError(EvntraceNativeError::IoError(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            "provider already registered or callback index exhausted",
+        )))
+    })?;
+    // Register before enabling so events emitted during the native call can be dispatched.
+    let registered = data.insert_provider(index, provider);
+    if let Err(error) = enable(&registered) {
+        data.remove_provider(guid);
+        return Err(error.into());
+    }
+    Ok(())
+}
+
 impl UserTrace {
     /// Create a UserTrace builder
     pub fn new() -> TraceBuilder<UserTrace> {
@@ -400,6 +421,46 @@ impl UserTrace {
             clock_type: ClockType::default(),
             trace_kind: PhantomData,
         }
+    }
+
+    /// Enable a provider on this owned, running session.
+    ///
+    /// A GUID already registered on this trace is rejected. Events emitted while
+    /// Windows is enabling the provider may invoke its callbacks before this method returns.
+    /// Buffered events from an earlier registration of the same GUID may reach the new callback.
+    /// A trace opened with `open_existing` cannot be controlled.
+    pub fn enable_provider(&mut self, provider: Provider) -> TraceResult<()> {
+        if self.control_handle.Value == 0 {
+            return Err(EvntraceNativeError::InvalidHandle.into());
+        }
+        let data = match self.callback_data.as_ref() {
+            CallbackData::RealTime(data) => data,
+            _ => return Err(EvntraceNativeError::InvalidHandle.into()),
+        };
+        register_running_provider(data, provider, |provider| {
+            enable_provider(self.control_handle, provider)
+        })
+    }
+
+    /// Disable all registrations for this GUID on this owned session.
+    ///
+    /// Returns false if the provider was not registered. A callback already
+    /// selected for an event may start or finish after this method returns.
+    pub fn disable_provider(&mut self, guid: impl Into<GUID>) -> TraceResult<bool> {
+        if self.control_handle.Value == 0 {
+            return Err(EvntraceNativeError::InvalidHandle.into());
+        }
+        let guid = guid.into();
+        let data = match self.callback_data.as_ref() {
+            CallbackData::RealTime(data) => data,
+            _ => return Err(EvntraceNativeError::InvalidHandle.into()),
+        };
+        if !data.has_provider(guid) {
+            return Ok(false);
+        }
+        crate::native::evntrace::disable_provider(self.control_handle, guid)?;
+        data.remove_provider(guid);
+        Ok(true)
     }
 
     /// Drain the recorded failures from callbacks disabled by panic isolation.
@@ -513,7 +574,7 @@ mod private {
             callback_data: Arc<CallbackData>,
         ) -> Self;
         fn augmented_file_mode() -> u32;
-        fn enable_flags(_providers: &[Provider]) -> u32;
+        fn enable_flags<'a>(_providers: impl Iterator<Item = &'a Provider>) -> u32;
     }
 
     pub trait PrivateTraceTrait {
@@ -545,7 +606,7 @@ impl private::PrivateRealTimeTraceTrait for UserTrace {
     fn augmented_file_mode() -> u32 {
         0
     }
-    fn enable_flags(_providers: &[Provider]) -> u32 {
+    fn enable_flags<'a>(_providers: impl Iterator<Item = &'a Provider>) -> u32 {
         0
     }
 }
@@ -586,8 +647,8 @@ impl private::PrivateRealTimeTraceTrait for KernelTrace {
         }
     }
 
-    fn enable_flags(providers: &[Provider]) -> u32 {
-        providers.iter().fold(0, |acc, x| acc | x.kernel_flags())
+    fn enable_flags<'a>(providers: impl Iterator<Item = &'a Provider>) -> u32 {
+        providers.fold(0, |acc, x| acc | x.kernel_flags())
     }
 }
 
@@ -712,9 +773,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
     ///
     /// This will invoke the provider's callback whenever an event is available
     ///
-    /// # Note
-    /// Windows API seems to support removing providers, or changing its properties when the session is processing events (see <https://learn.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enabletraceex2#remarks>)    /// Currently, this crate only supports defining Providers and their settings when building the trace, because it is easier to ensure memory-safety this way.
-    /// It probably would be possible to support changing Providers when the trace is processing, but this is left as a TODO (see <https://github.com/n4r1b/ferrisetw/issues/54>)
+    /// For an already running user session, see [`UserTrace::enable_provider`].
     pub fn enable(mut self, provider: Provider) -> Self {
         self.rt_callback_data.add_provider(provider);
         self
@@ -789,7 +848,7 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
             if T::TRACE_KIND == private::TraceKind::User {
                 if let CallbackData::RealTime(data) = callback_data.as_ref() {
                     for prov in data.providers() {
-                        enable_provider(control_handle, prov)?;
+                        enable_provider(control_handle, &prov)?;
                         #[cfg(test)]
                         injected_startup_error(1)?;
                     }
@@ -797,7 +856,9 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
             }
             if T::TRACE_KIND == private::TraceKind::Kernel {
                 if let CallbackData::RealTime(data) = callback_data.as_ref() {
-                    if let Some(group_mask) = kernel_group_mask(data.providers()) {
+                    if let Some(group_mask) =
+                        kernel_group_mask(data.providers().iter().map(Arc::as_ref))
+                    {
                         set_kernel_group_mask(control_handle, &group_mask)?;
                         #[cfg(test)]
                         injected_startup_error(1)?;
@@ -1075,13 +1136,15 @@ pub fn stop_trace_by_name(trace_name: &str) -> TraceResult<()> {
 ///
 /// `TraceSetInformation(TraceSystemTraceEnableFlagsInfo)` is not supported before Windows 8,
 /// so it is only used when a provider actually needs a group mask.
-fn kernel_group_mask(providers: &[Provider]) -> Option<PERFINFO_GROUPMASK> {
-    if providers.iter().all(|p| p.kernel_group_mask() == 0) {
+fn kernel_group_mask<'a>(
+    providers: impl Iterator<Item = &'a Provider> + Clone,
+) -> Option<PERFINFO_GROUPMASK> {
+    if providers.clone().all(|p| p.kernel_group_mask() == 0) {
         return None;
     }
 
     let mut group_mask =
-        PERFINFO_GROUPMASK::with_enable_flags(KernelTrace::enable_flags(providers));
+        PERFINFO_GROUPMASK::with_enable_flags(KernelTrace::enable_flags(providers.clone()));
     for provider in providers {
         group_mask.or_assign_with_groupmask(provider.kernel_group_mask());
     }
@@ -1101,6 +1164,20 @@ mod test {
     use windows::Win32::System::LibraryLoader::{LoadLibraryExW, LOAD_LIBRARY_FLAGS};
 
     use crate::provider::kernel_providers;
+
+    #[test]
+    fn failed_runtime_enable_removes_the_provisional_registration() {
+        let data = RealTimeCallbackData::new(TraceKind::User);
+        let guid = GUID::from_u128(123);
+        let result = register_running_provider(&data, Provider::by_guid(guid).build(), |_| {
+            assert!(data.has_provider(guid));
+            Err(EvntraceNativeError::InvalidHandle)
+        });
+        assert!(result.is_err());
+        assert!(!data.has_provider(guid));
+        register_running_provider(&data, Provider::by_guid(guid).build(), |_| Ok(())).unwrap();
+        assert!(data.has_provider(guid));
+    }
 
     #[test]
     fn etl_path_validation_counts_utf16_units_and_rejects_nul() {
@@ -1375,7 +1452,7 @@ mod test {
             Provider::kernel(&kernel_providers::IMAGE_LOAD_PROVIDER).build(),
             Provider::kernel(&kernel_providers::PROCESS_PROVIDER).build(),
         ];
-        assert_eq!(kernel_group_mask(&providers), None);
+        assert_eq!(kernel_group_mask(providers.iter()), None);
     }
 
     #[test]
@@ -1388,7 +1465,7 @@ mod test {
             .kernel_group_mask(0x8000_0001)
             .build();
 
-        let group_mask = kernel_group_mask(&[image_load, object_manager, custom]).unwrap();
+        let group_mask = kernel_group_mask([image_load, object_manager, custom].iter()).unwrap();
         assert_eq!(group_mask.masks, [image_load_flags, 0, 0, 0, 0x41, 0, 0, 0]);
     }
 
