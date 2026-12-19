@@ -8,6 +8,9 @@
 #[path = "tdh_properties.rs"]
 mod properties;
 pub(crate) use properties::property_member_bytes;
+#[path = "tdh_event_map.rs"]
+mod event_map;
+pub(crate) use event_map::event_map_bytes;
 
 use std::alloc::Layout;
 use std::mem::size_of;

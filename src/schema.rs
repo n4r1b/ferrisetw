@@ -8,6 +8,10 @@ use crate::parser::layout::EventLayout;
 use once_cell::sync::OnceCell;
 use windows::core::GUID;
 
+#[path = "schema/event_map.rs"]
+mod event_map;
+pub use event_map::{EventMap, EventMapEntry, EventMapError, EventMapKind, EventMapValue};
+
 /// A schema suitable for parsing a given kind of event.
 ///
 /// It is usually retrieved from [`crate::schema_locator::SchemaLocator::event_schema`].
@@ -185,6 +189,32 @@ impl Schema {
         self.te_info.opcode_name()
     }
 
+    /// Retrieve the TDH map for a top-level property, if it has one.
+    ///
+    /// The record must be the event from which this schema was obtained. Maps may
+    /// be unavailable when the provider's manifest resources are not installed.
+    /// Pattern maps are returned as metadata; their expressions are not evaluated.
+    pub fn property_map(
+        &self,
+        record: &crate::EventRecord,
+        name: &str,
+    ) -> Result<Option<EventMap>, EventMapError> {
+        let index = self
+            .te_info
+            .map_property_index(name)
+            .map_err(EventMapError::Native)?
+            .ok_or(EventMapError::PropertyNotFound)?;
+        let map_name = self
+            .te_info
+            .property_map_name(index)
+            .map_err(EventMapError::Native)?;
+        let Some(map_name) = map_name else {
+            return Ok(None);
+        };
+        let bytes = crate::native::tdh::event_map_bytes(record, &map_name)
+            .map_err(EventMapError::Native)?;
+        event_map::decode(&bytes).map(Some)
+    }
     /// Parses the list of properties of the wrapped `TRACE_EVENT_INFO`
     ///
     /// This is parsed on first call, and cached for later use
@@ -376,5 +406,51 @@ mod metadata_tests {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod installed_map_tests {
+    use super::*;
+    use crate::native::tdh::TraceEventInfo;
+    use crate::EventRecord;
+    use windows::Win32::System::Diagnostics::Etw::{EVENT_DESCRIPTOR, EVENT_HEADER, EVENT_RECORD};
+
+    #[test]
+    #[ignore = "requires the installed Microsoft-Windows-DNS-Client manifest"]
+    fn installed_dns_manifest_exposes_value_map() {
+        // The manifest lookup uses only the provider and event descriptor.
+        let record = EventRecord(EVENT_RECORD {
+            EventHeader: EVENT_HEADER {
+                ProviderId: GUID::from_u128(0x1c95_126e_7eea_49a9_a3fe_a378_b03d_db4d),
+                EventDescriptor: EVENT_DESCRIPTOR {
+                    Id: 1001,
+                    Version: 0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+            ..Default::default()
+        });
+        let schema = Schema::new(
+            TraceEventInfo::build_from_event(&record).expect("installed DNS event schema"),
+        );
+        let map = schema
+            .property_map(&record, "DynamicAddress")
+            .expect("read TDH map")
+            .expect("mapped property");
+        assert_eq!(map.kind, EventMapKind::Value);
+        assert!(map
+            .entries
+            .iter()
+            .any(|entry| entry.value == EventMapValue::Integer(0) && !entry.label.is_empty()));
+        assert!(map
+            .entries
+            .iter()
+            .any(|entry| entry.value == EventMapValue::Integer(1) && !entry.label.is_empty()));
+        assert!(schema
+            .property_map(&record, "TotalServerCount")
+            .expect("unmapped property")
+            .is_none());
     }
 }
