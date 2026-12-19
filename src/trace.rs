@@ -1166,6 +1166,33 @@ mod test {
     use crate::provider::kernel_providers;
 
     #[test]
+    #[ignore = "requires permission to start a user ETW session"]
+    fn invalid_user_filter_is_rejected() {
+        let name = format!(
+            "ferrisetw-invalid-filter-{}-{}",
+            std::process::id(),
+            utils::rand_string()
+        );
+        let provider = Provider::by_guid(GUID::from_u128(123))
+            .add_filter(crate::provider::EventFilter::ByProcessIds(vec![]))
+            .build();
+        let result = UserTrace::new()
+            .named(name)
+            .stop_if_exist(false)
+            .enable(provider)
+            .start();
+        assert!(
+            matches!(
+                result,
+                Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(ref error)))
+                    if error.kind() == std::io::ErrorKind::InvalidInput
+                        && error.to_string().contains("invalid ETW event filter")
+            ),
+            "invalid filter must be reported before enabling the provider"
+        );
+    }
+
+    #[test]
     fn failed_runtime_enable_removes_the_provisional_registration() {
         let data = RealTimeCallbackData::new(TraceKind::User);
         let guid = GUID::from_u128(123);

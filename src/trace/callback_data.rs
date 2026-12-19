@@ -346,6 +346,11 @@ impl RealTimeCallbackData {
         };
         let mut failures = Vec::new();
         for (provider_index, prov) in first.into_iter().chain(remaining) {
+            if self.trace_kind == TraceKind::Kernel
+                && !prov.matches_kernel_process_id(record.process_id())
+            {
+                continue;
+            }
             failures.extend(
                 prov.on_event(record, &self.schema_locator, self.isolate_callback_panics)
                     .into_iter()
@@ -798,5 +803,36 @@ mod tests {
         data.dispatch(&record(PROVIDER_A, CLASSIC_HEADER), no_lookup);
         data.dispatch(&record(MOF_EVENT_CLASS, CLASSIC_HEADER), no_lookup);
         assert_eq!(counts(&counters), [1, 0]);
+    }
+
+    #[test]
+    fn kernel_pid_filter_uses_header_and_is_scoped_to_registration() {
+        let mut data = RealTimeCallbackData::new(TraceKind::Kernel);
+        let filtered = Arc::new(AtomicUsize::new(0));
+        let unfiltered = Arc::new(AtomicUsize::new(0));
+        let filtered_count = Arc::clone(&filtered);
+        let unfiltered_count = Arc::clone(&unfiltered);
+        data.add_provider(
+            Provider::by_guid(PROVIDER_A)
+                .add_filter(crate::provider::EventFilter::ByPids(vec![42]))
+                .add_callback(move |_, _| {
+                    filtered_count.fetch_add(1, Ordering::Relaxed);
+                })
+                .build(),
+        );
+        data.add_provider(
+            Provider::by_guid(PROVIDER_A)
+                .add_callback(move |_, _| {
+                    unfiltered_count.fetch_add(1, Ordering::Relaxed);
+                })
+                .build(),
+        );
+        let mut event = record(PROVIDER_A, CLASSIC_HEADER);
+        event.0.EventHeader.ProcessId = 42;
+        data.dispatch(&event, no_lookup);
+        event.0.EventHeader.ProcessId = 43;
+        data.dispatch(&event, no_lookup);
+        assert_eq!(filtered.load(Ordering::Relaxed), 1);
+        assert_eq!(unfiltered.load(Ordering::Relaxed), 2);
     }
 }
