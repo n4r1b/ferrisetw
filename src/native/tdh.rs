@@ -5,6 +5,8 @@
 //!
 //! This module shouldn't be accessed directly. Modules from the the crate level provide a safe API to interact
 //! with the crate
+#[path = "tdh_custom.rs"]
+mod custom;
 #[path = "tdh_properties.rs"]
 mod properties;
 pub(crate) use properties::property_member_bytes;

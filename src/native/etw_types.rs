@@ -546,6 +546,8 @@ pub enum DecodingSource {
     DecodingSourceWPP,
     DecodingSourceTlg,
     DecodingSourceMax,
+    /// A schema explicitly registered with the locator.
+    Custom,
 }
 
 impl From<Etw::DECODING_SOURCE> for DecodingSource {

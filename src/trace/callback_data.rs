@@ -120,7 +120,7 @@ struct ProviderRegistry {
 pub struct RealTimeCallbackData {
     /// Represents how many events have been handled so far
     events_handled: AtomicUsize,
-    schema_locator: SchemaLocator,
+    schema_locator: Arc<SchemaLocator>,
     /// List of Providers associated with the Trace. This also owns the callback closures and their state
     providers: RwLock<ProviderRegistry>,
     callbacks: RwLock<Vec<CallbackSlot>>,
@@ -132,7 +132,7 @@ pub struct RealTimeCallbackData {
 pub struct CallbackDataFromFile {
     /// Represents how many events have been handled so far
     events_handled: AtomicUsize,
-    schema_locator: SchemaLocator,
+    schema_locator: Arc<SchemaLocator>,
     callbacks: RwLock<Vec<CallbackSlot>>,
     pub(crate) isolate_callback_panics: bool,
     failures: CallbackFailures,
@@ -183,10 +183,14 @@ impl std::fmt::Debug for RealTimeCallbackData {
     }
 }
 impl RealTimeCallbackData {
+    pub fn set_schema_locator(&mut self, locator: Arc<SchemaLocator>) {
+        self.schema_locator = locator;
+    }
+
     pub fn new(trace_kind: TraceKind) -> Self {
         Self {
             events_handled: AtomicUsize::new(0),
-            schema_locator: SchemaLocator::new(),
+            schema_locator: Arc::new(SchemaLocator::new()),
             providers: RwLock::new(ProviderRegistry::default()),
             callbacks: RwLock::new(Vec::new()),
             isolate_callback_panics: false,
@@ -369,10 +373,14 @@ impl RealTimeCallbackData {
 }
 
 impl CallbackDataFromFile {
+    pub fn set_schema_locator(&mut self, locator: Arc<SchemaLocator>) {
+        self.schema_locator = locator;
+    }
+
     pub fn new(callback: EtwCallback) -> Self {
         Self {
             events_handled: AtomicUsize::new(0),
-            schema_locator: SchemaLocator::new(),
+            schema_locator: Arc::new(SchemaLocator::new()),
             callbacks: RwLock::new(vec![CallbackSlot::new(callback)]),
             isolate_callback_panics: false,
             failures: CallbackFailures::default(),

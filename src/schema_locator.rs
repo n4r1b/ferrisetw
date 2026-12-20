@@ -8,7 +8,7 @@ use windows::core::GUID;
 use crate::native::etw_types::event_record::EventRecord;
 use crate::native::tdh;
 use crate::native::tdh::TraceEventInfo;
-use crate::schema::Schema;
+use crate::schema::{CustomSchema, CustomSchemaError, Schema};
 
 /// Schema module errors
 #[derive(Debug)]
@@ -76,6 +76,7 @@ const MAX_TRACELOGGING_SCHEMAS: usize = 256;
 
 struct SchemaCache {
     entries: HashMap<SchemaKey, Arc<Schema>>,
+    custom: HashMap<SchemaKey, Arc<Schema>>,
     tracelogging_order: VecDeque<SchemaKey>,
     tracelogging_capacity: usize,
 }
@@ -84,6 +85,7 @@ impl Default for SchemaCache {
     fn default() -> Self {
         Self {
             entries: HashMap::new(),
+            custom: HashMap::new(),
             tracelogging_order: VecDeque::new(),
             tracelogging_capacity: MAX_TRACELOGGING_SCHEMAS,
         }
@@ -92,7 +94,7 @@ impl Default for SchemaCache {
 
 impl SchemaCache {
     fn get(&self, key: &SchemaKey) -> Option<&Arc<Schema>> {
-        self.entries.get(key)
+        self.custom.get(key).or_else(|| self.entries.get(key))
     }
 
     // Called after a cache miss and successful schema resolution under the same lock.
@@ -146,6 +148,31 @@ impl std::fmt::Debug for SchemaLocator {
 impl SchemaLocator {
     pub(crate) fn new() -> Self {
         Self::default()
+    }
+
+    /// Register a schema for an exact event header identity.
+    ///
+    /// Registered schemas take precedence over cached or newly obtained TDH schemas.
+    /// Embedded TraceLogging metadata is never overridden. Existing returned schemas
+    /// remain valid. Register before processing events when possible.
+    pub fn register_custom_schema(&self, schema: CustomSchema) -> Result<(), CustomSchemaError> {
+        let identity = schema.key;
+        let key = SchemaKey {
+            provider: identity.provider,
+            id: identity.id,
+            version: identity.version,
+            opcode: identity.opcode,
+            level: identity.level,
+            tracelogging_metadata: None,
+        };
+        let mut cache = self.schemas.lock().unwrap_or_else(PoisonError::into_inner);
+        if cache.custom.contains_key(&key) {
+            return Err(CustomSchemaError::AlreadyRegistered);
+        }
+        let compiled = Arc::new(Schema::new_custom(&schema)?);
+        cache.entries.remove(&key);
+        cache.custom.insert(key, compiled);
+        Ok(())
     }
 
     /// Retrieve the Schema of an ETW Event

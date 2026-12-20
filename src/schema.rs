@@ -8,6 +8,10 @@ use crate::parser::layout::EventLayout;
 use once_cell::sync::OnceCell;
 use windows::core::GUID;
 
+#[path = "schema/custom.rs"]
+mod custom;
+pub use custom::{CustomEventKey, CustomProperty, CustomSchema, CustomSchemaError, CustomType};
+
 #[path = "schema/event_map.rs"]
 mod event_map;
 pub use event_map::{EventMap, EventMapEntry, EventMapError, EventMapKind, EventMapValue};
@@ -20,6 +24,7 @@ pub use event_map::{EventMap, EventMapEntry, EventMapError, EventMapKind, EventM
 /// with a few info parsed (and cached) out of it
 pub struct Schema {
     te_info: TraceEventInfo,
+    custom: bool,
     cached_properties: OnceCell<Result<Vec<Property>, PropertyError>>,
     /// Parser layout derived from `cached_properties`, shared by every event of this type.
     layout: OnceCell<EventLayout>,
@@ -96,9 +101,21 @@ impl Schema {
     pub(crate) fn new(te_info: TraceEventInfo) -> Self {
         Schema {
             te_info,
+            custom: false,
             cached_properties: OnceCell::new(),
             layout: OnceCell::new(),
         }
+    }
+
+    pub(crate) fn new_custom(schema: &CustomSchema) -> Result<Self, CustomSchemaError> {
+        let mut result = Self::new(TraceEventInfo::from_custom(schema)?);
+        result.custom = true;
+        Ok(result)
+    }
+
+    /// Whether this schema was explicitly registered instead of obtained from TDH.
+    pub fn is_custom(&self) -> bool {
+        self.custom
     }
 
     /// The parser layout for [`Self::properties`], built on first use.
@@ -124,7 +141,11 @@ impl Schema {
     /// };
     /// ```
     pub fn decoding_source(&self) -> DecodingSource {
-        self.te_info.decoding_source()
+        if self.custom {
+            DecodingSource::Custom
+        } else {
+            self.te_info.decoding_source()
+        }
     }
 
     /// Use the `provider_name` function to obtain the Provider name from the `TRACE_EVENT_INFO`
@@ -454,3 +475,7 @@ mod installed_map_tests {
             .is_none());
     }
 }
+
+#[cfg(test)]
+#[path = "schema/custom_tests.rs"]
+mod custom_tests;

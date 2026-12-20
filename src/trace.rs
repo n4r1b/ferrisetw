@@ -698,6 +698,12 @@ fn close_real_time_trace(
 }
 
 impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
+    /// Use a preconfigured schema locator for this trace.
+    pub fn with_schema_locator(mut self, locator: Arc<SchemaLocator>) -> Self {
+        self.rt_callback_data.set_schema_locator(locator);
+        self
+    }
+
     /// Disable a user callback after its first unwinding panic and continue with the other callbacks.
     ///
     /// Disabled callbacks do not receive subsequent events. Drain failures through
@@ -1020,6 +1026,12 @@ impl FileTrace {
 }
 
 impl FileTraceBuilder {
+    /// Use a preconfigured schema locator for this file trace.
+    pub fn with_schema_locator(mut self, locator: Arc<SchemaLocator>) -> Self {
+        self.callback_data.set_schema_locator(locator);
+        self
+    }
+
     /// Adds another callback after those already registered on this file trace.
     pub fn add_callback<F>(mut self, callback: F) -> Self
     where
