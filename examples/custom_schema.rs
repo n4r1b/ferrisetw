@@ -1,11 +1,12 @@
-//! Decode KernelTraceControl ImageID events using the layout referenced in issue #8.
+//! Decode KernelTraceControl ImageID events in a merged ETL.
 //! Usage: cargo run --example custom_schema -- path-to-trace.etl
-//! The header identity and payload layout must match the trace being read.
+
+#[path = "support/image_id.rs"]
+mod image_id;
 
 use ferrisetw::parser::Parser;
-use ferrisetw::schema::{CustomEventKey, CustomProperty, CustomSchema, CustomType};
 use ferrisetw::trace::{FileTrace, TraceTrait};
-use ferrisetw::{EventRecord, SchemaLocator, GUID};
+use ferrisetw::{EventRecord, SchemaLocator};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -16,28 +17,9 @@ fn main() {
             .expect("provide an ETL file path"),
     );
     let locator = Arc::new(SchemaLocator::default());
-    let image_id = CustomSchema::new(
-        CustomEventKey {
-            provider: GUID::from_u128(0xb3e675d7_2554_4f18_830b_2762732560de),
-            id: 0,
-            version: 2,
-            opcode: 0,
-            level: 0,
-        },
-        "KernelTraceControl",
-        "ImageID",
-        "",
-        vec![
-            CustomProperty::new("ImageBase", CustomType::Pointer),
-            CustomProperty::new("ImageSize", CustomType::U32),
-            CustomProperty::new("Unknown", CustomType::Pointer),
-            CustomProperty::new("TimeDateStamp", CustomType::U32),
-            CustomProperty::new("OriginalFileName", CustomType::UnicodeString),
-        ],
-    )
-    .unwrap();
-    locator.register_custom_schema(image_id).unwrap();
-
+    locator
+        .register_custom_schema(image_id::image_id_schema().unwrap())
+        .unwrap();
     let callback = |record: &EventRecord, locator: &SchemaLocator| {
         if let Ok(schema) = locator.event_schema(record) {
             if schema.is_custom() {
