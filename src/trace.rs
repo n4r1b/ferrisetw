@@ -127,6 +127,15 @@ pub enum CallbackSource {
         /// Zero-based index among the trace's callbacks.
         callback_index: usize,
     },
+    /// A predicate added to a registered provider.
+    ProviderPredicate {
+        /// Zero-based index among the trace's provider registrations.
+        provider_index: usize,
+        /// GUID of the registered provider.
+        provider_guid: GUID,
+        /// Zero-based index among this registration's predicates.
+        predicate_index: usize,
+    },
     /// A callback added to a registered provider.
     Provider {
         /// Zero-based index among the trace's provider registrations.
@@ -138,11 +147,11 @@ pub enum CallbackSource {
     },
 }
 
-/// An unwinding panic that caused a callback to be disabled.
+/// An unwinding panic that caused a callback or provider predicate to be disabled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CallbackFailure {
-    /// The callback registration that was disabled.
+    /// The callback or predicate registration that was disabled.
     pub source: CallbackSource,
     /// Provider GUID from the event header.
     pub event_provider_guid: GUID,
@@ -463,9 +472,9 @@ impl UserTrace {
         Ok(true)
     }
 
-    /// Drain the recorded failures from callbacks disabled by panic isolation.
+    /// Drain failures from callbacks and provider predicates disabled by panic isolation.
     ///
-    /// Each disabled callback is reported once. Draining does not re-enable it.
+    /// Each disabled registration is reported once. Draining does not re-enable it.
     pub fn take_callback_failures(&self) -> Vec<CallbackFailure> {
         self.callback_data.take_callback_failures()
     }
@@ -497,9 +506,9 @@ impl KernelTrace {
         builder.named(format!("n4r1b-trace-{}", utils::rand_string()))
     }
 
-    /// Drain the recorded failures from callbacks disabled by panic isolation.
+    /// Drain failures from callbacks and provider predicates disabled by panic isolation.
     ///
-    /// Each disabled callback is reported once. Draining does not re-enable it.
+    /// Each disabled registration is reported once. Draining does not re-enable it.
     pub fn take_callback_failures(&self) -> Vec<CallbackFailure> {
         self.callback_data.take_callback_failures()
     }
@@ -706,7 +715,8 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
 
     /// Disable a user callback after its first unwinding panic and continue with the other callbacks.
     ///
-    /// Disabled callbacks do not receive subsequent events. Drain failures through
+    /// Disabled callbacks do not receive subsequent events. A disabled provider predicate blocks
+    /// its provider registration. Drain failures through
     /// [`UserTrace::take_callback_failures`] or [`KernelTrace::take_callback_failures`].
     /// This does not undo changes a callback made to shared application state before it panicked.
     /// The usual Rust panic hook still runs. This option cannot recover when compiled with
@@ -780,6 +790,8 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
     /// This will invoke the provider's callback whenever an event is available
     ///
     /// For an already running user session, see [`UserTrace::enable_provider`].
+    /// User traces require registrations of the same GUID to use identical native settings.
+    /// Conflicting settings are rejected before the session starts.
     pub fn enable(mut self, provider: Provider) -> Self {
         self.rt_callback_data.add_provider(provider);
         self
@@ -813,6 +825,22 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
     ///   This convenience function spawns a thread for you, call [`TraceBuilder::start`] on the trace, and returns immediately.<br/>
     ///   This option returns a `T`, so you can explicitly stop the trace, but there is no way to get the status code of the ProcessTrace API.
     pub fn start(self) -> TraceResult<(T, TraceHandle)> {
+        if T::TRACE_KIND == private::TraceKind::User {
+            let providers = self.rt_callback_data.providers();
+            for (index, provider) in providers.iter().enumerate() {
+                if providers[..index].iter().any(|previous| {
+                    previous.guid() == provider.guid() && !provider.same_user_enablement(previous)
+                }) {
+                    return Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidInput,
+                            "conflicting user provider settings for the same GUID",
+                        ),
+                    )));
+                }
+            }
+        }
+
         if self.stack_events.len() > 256 {
             return Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(
                 std::io::Error::new(

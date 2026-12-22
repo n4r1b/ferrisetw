@@ -5,6 +5,7 @@ use crate::native::etw_types::event_record::EventRecord;
 use crate::native::tdh;
 use crate::schema_locator::SchemaLocator;
 use crate::trace::callback_data::{invoke_callbacks, CallbackSlot, PanicPayload};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use std::sync::{Arc, PoisonError, RwLock};
 use windows::core::GUID;
@@ -29,6 +30,18 @@ impl From<crate::native::PlaError> for ProviderError {
     }
 }
 
+type Predicate = Box<dyn FnMut(&EventRecord, &SchemaLocator) -> bool + Send + Sync + 'static>;
+
+struct PredicateSlot {
+    predicate: Predicate,
+    disabled: bool,
+}
+
+pub(crate) enum ProviderFailure {
+    Predicate(usize, PanicPayload),
+    Callback(usize, PanicPayload),
+}
+
 /// Describes an ETW Provider to use, along with its options
 pub struct Provider {
     /// Provider GUID
@@ -51,6 +64,7 @@ pub struct Provider {
     filters: Vec<EventFilter>,
     /// Callbacks that will receive events from this Provider
     callbacks: Arc<RwLock<Vec<CallbackSlot>>>,
+    predicates: Option<RwLock<Vec<PredicateSlot>>>,
 }
 
 /// A Builder for a `Provider`
@@ -66,6 +80,7 @@ pub struct ProviderBuilder {
     kernel_group_mask: u32,
     filters: Vec<EventFilter>,
     callbacks: Arc<RwLock<Vec<CallbackSlot>>>,
+    predicates: Vec<PredicateSlot>,
 }
 
 impl std::fmt::Debug for ProviderBuilder {
@@ -107,6 +122,7 @@ impl Provider {
             kernel_group_mask: 0,
             filters: Vec::new(),
             callbacks: Arc::new(RwLock::new(Vec::new())),
+            predicates: Vec::new(),
         }
     }
 
@@ -173,12 +189,28 @@ impl Provider {
         &self.filters
     }
 
-    /// Match the event-header PID for kernel trace callback delivery.
-    pub(crate) fn matches_kernel_process_id(&self, process_id: u32) -> bool {
+    /// Whether enabling either registration produces the same native configuration.
+    pub(crate) fn same_user_enablement(&self, other: &Self) -> bool {
+        self.guid == other.guid
+            && self.any == other.any
+            && self.all == other.all
+            && self.level == other.level
+            && self.trace_flags == other.trace_flags
+            && matches!(
+                (
+                    event_filter::normalize_native_filters(&self.filters),
+                    event_filter::normalize_native_filters(&other.filters),
+                ),
+                (Ok(left), Ok(right)) if left == right
+            )
+    }
+
+    /// Match event-header filters for kernel trace callback delivery.
+    pub(crate) fn matches_kernel_event(&self, process_id: u32, event_id: u16) -> bool {
         self.filters.iter().all(|filter| match filter {
             EventFilter::ByPids(pids) => pids.iter().any(|pid| u32::from(*pid) == process_id),
             EventFilter::ByProcessIds(pids) => pids.contains(&process_id),
-            EventFilter::ByEventIds(_) => true,
+            EventFilter::ByEventIds(ids) => ids.contains(&event_id),
         })
     }
 
@@ -187,10 +219,40 @@ impl Provider {
         record: &EventRecord,
         locator: &SchemaLocator,
         isolate_panics: bool,
-    ) -> Vec<(usize, PanicPayload)> {
+    ) -> Vec<ProviderFailure> {
+        if let Some(predicates) = &self.predicates {
+            let Ok(mut predicates) = predicates.write() else {
+                return Vec::new();
+            };
+            for (index, slot) in predicates.iter_mut().enumerate() {
+                // A failed predicate must never allow subsequent events through.
+                if slot.disabled {
+                    return Vec::new();
+                }
+                let matches = if isolate_panics {
+                    match catch_unwind(AssertUnwindSafe(|| (slot.predicate)(record, locator))) {
+                        Ok(matches) => matches,
+                        Err(payload) => {
+                            slot.disabled = true;
+                            return vec![ProviderFailure::Predicate(index, payload)];
+                        }
+                    }
+                } else {
+                    (slot.predicate)(record, locator)
+                };
+                if !matches {
+                    return Vec::new();
+                }
+            }
+        }
         self.callbacks.write().map_or_else(
             |_| Vec::new(),
-            |mut callbacks| invoke_callbacks(&mut callbacks, record, locator, isolate_panics),
+            |mut callbacks| {
+                invoke_callbacks(&mut callbacks, record, locator, isolate_panics)
+                    .into_iter()
+                    .map(|(index, payload)| ProviderFailure::Callback(index, payload))
+                    .collect()
+            },
         )
     }
 }
@@ -334,10 +396,41 @@ impl ProviderBuilder {
         self
     }
 
+    /// Add a consumer-side predicate for this provider's callbacks.
+    ///
+    /// All predicates must return true. They run in registration order and stop at
+    /// the first false result. Trace-wide callbacks still receive the event.
+    /// These predicates run after ETW delivery and do not change native filters.
+    /// With callback panic isolation enabled, a panicking predicate is reported
+    /// through `take_callback_failures` and blocks further events for this
+    /// provider registration.
+    ///
+    /// # Example
+    /// ```
+    /// # use ferrisetw::provider::Provider;
+    /// # use windows::core::GUID;
+    /// let provider = Provider::by_guid(GUID::zeroed())
+    ///     .add_predicate(|event, _| event.level() <= 3)
+    ///     .add_predicate(|event, _| event.event_id() == 42)
+    ///     .build();
+    /// ```
+    pub fn add_predicate<T>(mut self, predicate: T) -> Self
+    where
+        T: FnMut(&EventRecord, &SchemaLocator) -> bool + Send + Sync + 'static,
+    {
+        self.predicates.push(PredicateSlot {
+            predicate: Box::new(predicate),
+            disabled: false,
+        });
+        self
+    }
+
     /// Add a filter to this Provider.
     ///
     /// Adding multiple filters will bind them with an `AND` relationship.<br/>
     /// If you want an `OR` relationship, include them in the same `EventFilter`.
+    /// User traces combine repeated filter types before enabling the provider.
+    /// An empty intersection is rejected as invalid input.
     ///
     /// # Example
     /// ```
@@ -371,6 +464,11 @@ impl ProviderBuilder {
     /// ```
     // TODO: should we check if callbacks is empty ???
     pub fn build(self) -> Provider {
+        let predicates = if self.predicates.is_empty() {
+            None
+        } else {
+            Some(RwLock::new(self.predicates))
+        };
         Provider {
             guid: self.guid,
             any: self.any,
@@ -381,6 +479,7 @@ impl ProviderBuilder {
             kernel_group_mask: self.kernel_group_mask,
             filters: self.filters,
             callbacks: self.callbacks,
+            predicates,
         }
     }
 }
@@ -389,6 +488,26 @@ impl ProviderBuilder {
 mod tests {
     use super::*;
     use std::panic::AssertUnwindSafe;
+
+    #[test]
+    fn user_enablement_compares_native_settings_not_callbacks() {
+        let guid = GUID::from_u128(42);
+        let first = Provider::by_guid(guid)
+            .add_filter(EventFilter::ByPids(vec![7, 42]))
+            .add_filter(EventFilter::ByProcessIds(vec![42]))
+            .add_callback(|_, _| {})
+            .build();
+        let same = Provider::by_guid(guid)
+            .add_filter(EventFilter::ByProcessIds(vec![42]))
+            .add_predicate(|_, _| true)
+            .build();
+        let different = Provider::by_guid(guid)
+            .add_filter(EventFilter::ByProcessIds(vec![7]))
+            .build();
+        assert!(first.same_user_enablement(&same));
+        assert!(!first.same_user_enablement(&different));
+        assert!(!first.same_user_enablement(&Provider::by_guid(guid).level(3).build()));
+    }
 
     fn poison(callbacks: &RwLock<Vec<CallbackSlot>>) {
         let _ = std::panic::catch_unwind(AssertUnwindSafe(|| {

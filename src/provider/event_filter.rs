@@ -12,7 +12,7 @@ use windows::Win32::System::Diagnostics::Etw::{
 /// Specifies how this provider will filter its events
 ///
 /// Some filters are not effective prior to Windows 8.1 ([source](https://learn.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor#remarks))
-#[derive(Debug)]
+#[derive(Debug, PartialEq, Eq)]
 pub enum EventFilter {
     /// Filter by PID. Prefer [`Self::ByProcessIds`] for full 32-bit Windows PIDs.
     ///
@@ -29,11 +29,63 @@ pub enum EventFilter {
     /// the different kernel and user trace semantics.
     ByProcessIds(Vec<u32>),
     /// Filter by ETW Event ID.
+    ///
+    /// For a KernelTrace this checks the event header at callback delivery.
+    /// Classic events may use an opcode instead of a meaningful event ID.
+    /// Windows ignores native event-ID filters for TraceLogging providers.
     ByEventIds(Vec<u16>),
     // TODO: see https://docs.microsoft.com/en-us/windows/win32/api/evntprov/ns-evntprov-event_filter_descriptor
     //       and https://docs.microsoft.com/en-us/windows/win32/api/evntrace/nf-evntrace-enabletraceex2#remarks
     //       other filter types are possible
     //       I'm not always sure what they mean though
+}
+
+/// Normalize filters for EnableTraceEx2, which accepts one descriptor per type.
+/// Repeated filters are intersections, including the two PID spellings.
+pub(crate) fn normalize_native_filters(
+    filters: &[EventFilter],
+) -> Result<Vec<EventFilter>, Box<dyn Error>> {
+    fn intersect<T: Copy + Ord>(
+        slot: &mut Option<Vec<T>>,
+        mut values: Vec<T>,
+    ) -> Result<(), Box<dyn Error>> {
+        values.sort_unstable();
+        values.dedup();
+        if let Some(previous) = slot {
+            previous.retain(|value| values.binary_search(value).is_ok());
+            if previous.is_empty() {
+                return Err("filter intersection is empty".into());
+            }
+        } else {
+            if values.is_empty() {
+                return Err("filter must not be empty".into());
+            }
+            *slot = Some(values);
+        }
+        Ok(())
+    }
+
+    let mut pids = None;
+    let mut ids = None;
+    for filter in filters {
+        // Preserve the native limits for each supplied filter.
+        filter.to_event_filter_descriptor()?;
+        match filter {
+            EventFilter::ByPids(values) => {
+                intersect(&mut pids, values.iter().copied().map(u32::from).collect())?
+            }
+            EventFilter::ByProcessIds(values) => intersect(&mut pids, values.clone())?,
+            EventFilter::ByEventIds(values) => intersect(&mut ids, values.clone())?,
+        }
+    }
+    let mut result = Vec::new();
+    if let Some(pids) = pids {
+        result.push(EventFilter::ByProcessIds(pids));
+    }
+    if let Some(ids) = ids {
+        result.push(EventFilter::ByEventIds(ids));
+    }
+    Ok(result)
 }
 
 impl EventFilter {
@@ -176,6 +228,29 @@ impl Drop for EventFilterDescriptor {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn native_filters_intersect_repeated_types_and_pid_aliases() {
+        let filters = [
+            EventFilter::ByPids(vec![7, 42]),
+            EventFilter::ByProcessIds(vec![42, 70_000]),
+            EventFilter::ByEventIds(vec![1, 2, 3]),
+            EventFilter::ByEventIds(vec![2, 3, 4]),
+        ];
+        let combined = normalize_native_filters(&filters).expect("valid intersection");
+        assert!(matches!(&combined[..], [
+            EventFilter::ByProcessIds(pids), EventFilter::ByEventIds(ids)
+        ] if pids == &[42] && ids == &[2, 3]));
+        assert!(normalize_native_filters(&[
+            EventFilter::ByEventIds(vec![1]),
+            EventFilter::ByEventIds(vec![2]),
+        ])
+        .is_err());
+        assert!(normalize_native_filters(&[EventFilter::ByEventIds(vec![])]).is_err());
+        assert!(normalize_native_filters(&[])
+            .expect("no filters")
+            .is_empty());
+    }
 
     #[test]
     fn pid_descriptor_uses_dwords_without_truncation() {

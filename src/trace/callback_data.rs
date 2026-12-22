@@ -7,7 +7,7 @@ use windows::core::GUID;
 use windows::Win32::System::Diagnostics::Etw;
 
 use crate::native::etw_types::event_record::EventRecord;
-use crate::provider::Provider;
+use crate::provider::{Provider, ProviderFailure};
 use crate::schema_locator::SchemaLocator;
 use crate::trace::{CallbackFailure, CallbackSource, RealTimeTraceTrait, TraceKind};
 use crate::EtwCallback;
@@ -351,18 +351,31 @@ impl RealTimeCallbackData {
         let mut failures = Vec::new();
         for (provider_index, prov) in first.into_iter().chain(remaining) {
             if self.trace_kind == TraceKind::Kernel
-                && !prov.matches_kernel_process_id(record.process_id())
+                && !prov.matches_kernel_event(record.process_id(), record.event_id())
             {
                 continue;
             }
             failures.extend(
                 prov.on_event(record, &self.schema_locator, self.isolate_callback_panics)
                     .into_iter()
-                    .map(|(callback_index, payload)| {
-                        let source = CallbackSource::Provider {
-                            provider_index,
-                            provider_guid: prov.guid(),
-                            callback_index,
+                    .map(|failure| {
+                        let (source, payload) = match failure {
+                            ProviderFailure::Callback(callback_index, payload) => (
+                                CallbackSource::Provider {
+                                    provider_index,
+                                    provider_guid: prov.guid(),
+                                    callback_index,
+                                },
+                                payload,
+                            ),
+                            ProviderFailure::Predicate(predicate_index, payload) => (
+                                CallbackSource::ProviderPredicate {
+                                    provider_index,
+                                    provider_guid: prov.guid(),
+                                    predicate_index,
+                                },
+                                payload,
+                            ),
                         };
                         (callback_failure(record, source), payload)
                     }),
@@ -470,6 +483,113 @@ mod tests {
         counters.iter().map(|c| c.load(Ordering::Relaxed)).collect()
     }
 
+    #[test]
+    fn provider_predicates_gate_only_their_callbacks_on_both_trace_kinds() {
+        for kind in [TraceKind::User, TraceKind::Kernel] {
+            let mut data = RealTimeCallbackData::new(kind);
+            let calls = Arc::new(AtomicUsize::new(0));
+            let other = Arc::new(AtomicUsize::new(0));
+            let trace = Arc::new(AtomicUsize::new(0));
+            let (a, b, t) = (calls.clone(), other.clone(), trace.clone());
+            data.add_callback(Box::new(move |_, _| {
+                t.fetch_add(1, Ordering::Relaxed);
+            }));
+            data.add_provider(
+                Provider::by_guid(PROVIDER_A)
+                    .add_predicate(|event, _| event.event_id() >= 10)
+                    .add_predicate(|event, _| event.event_id() % 2 == 0)
+                    .add_callback(move |_, _| {
+                        a.fetch_add(1, Ordering::Relaxed);
+                    })
+                    .build(),
+            );
+            data.add_provider(
+                Provider::by_guid(PROVIDER_A)
+                    .add_callback(move |_, _| {
+                        b.fetch_add(1, Ordering::Relaxed);
+                    })
+                    .build(),
+            );
+            let mut event = record(PROVIDER_A, HEADER_64_BIT);
+            for id in [8, 11, 12] {
+                event.0.EventHeader.EventDescriptor.Id = id;
+                data.on_event(&event);
+            }
+            assert_eq!(calls.load(Ordering::Relaxed), 1);
+            assert_eq!(other.load(Ordering::Relaxed), 3);
+            assert_eq!(trace.load(Ordering::Relaxed), 3);
+        }
+    }
+
+    #[test]
+    fn isolated_predicate_panic_blocks_its_provider_and_reports_source() {
+        let mut data = RealTimeCallbackData::new(TraceKind::User);
+        data.isolate_callback_panics = true;
+        let calls = Arc::new(AtomicUsize::new(0));
+        let other = Arc::new(AtomicUsize::new(0));
+        let (a, b) = (calls.clone(), other.clone());
+        data.add_provider(
+            Provider::by_guid(PROVIDER_A)
+                .add_predicate(|_, _| panic!("predicate failed"))
+                .add_callback(move |_, _| {
+                    a.fetch_add(1, Ordering::Relaxed);
+                })
+                .build(),
+        );
+        data.add_provider(
+            Provider::by_guid(PROVIDER_A)
+                .add_callback(move |_, _| {
+                    b.fetch_add(1, Ordering::Relaxed);
+                })
+                .build(),
+        );
+        let event = record(PROVIDER_A, HEADER_64_BIT);
+        data.on_event(&event);
+        data.on_event(&event);
+        let failures = data.take_callback_failures();
+        assert_eq!(failures.len(), 1);
+        assert_eq!(
+            failures[0].source,
+            CallbackSource::ProviderPredicate {
+                provider_index: 0,
+                provider_guid: PROVIDER_A,
+                predicate_index: 0,
+            }
+        );
+        assert_eq!(calls.load(Ordering::Relaxed), 0);
+        assert_eq!(other.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    fn kernel_event_id_filter_gates_only_its_registration() {
+        let mut data = RealTimeCallbackData::new(TraceKind::Kernel);
+        let filtered = Arc::new(AtomicUsize::new(0));
+        let all = Arc::new(AtomicUsize::new(0));
+        let (f, a) = (filtered.clone(), all.clone());
+        data.add_provider(
+            Provider::by_guid(PROVIDER_A)
+                .add_filter(crate::provider::EventFilter::ByEventIds(vec![42, 43]))
+                .add_filter(crate::provider::EventFilter::ByEventIds(vec![42, 44]))
+                .add_callback(move |_, _| {
+                    f.fetch_add(1, Ordering::Relaxed);
+                })
+                .build(),
+        );
+        data.add_provider(
+            Provider::by_guid(PROVIDER_A)
+                .add_callback(move |_, _| {
+                    a.fetch_add(1, Ordering::Relaxed);
+                })
+                .build(),
+        );
+        let mut event = record(PROVIDER_A, HEADER_64_BIT);
+        for id in [42, 43, 44, 45] {
+            event.0.EventHeader.EventDescriptor.Id = id;
+            data.on_event(&event);
+        }
+        assert_eq!(filtered.load(Ordering::Relaxed), 1);
+        assert_eq!(all.load(Ordering::Relaxed), 4);
+    }
     fn no_lookup(_: &EventRecord) -> Option<GUID> {
         panic!("the schema must not be looked up for this event")
     }
