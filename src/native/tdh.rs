@@ -37,6 +37,15 @@ pub enum TdhNativeError {
     IoError(std::io::Error),
 }
 
+impl std::error::Error for TdhNativeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(error) => Some(error),
+            Self::AllocationError => None,
+        }
+    }
+}
+
 pub type TdhNativeResult<T> = Result<T, TdhNativeError>;
 
 impl std::fmt::Display for TdhNativeError {

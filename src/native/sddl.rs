@@ -15,6 +15,15 @@ pub enum SddlNativeError {
     IoError(std::io::Error),
 }
 
+impl std::error::Error for SddlNativeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SidParseError(error) => Some(error),
+            Self::IoError(error) => Some(error),
+        }
+    }
+}
+
 impl From<Utf8Error> for SddlNativeError {
     fn from(err: Utf8Error) -> Self {
         SddlNativeError::SidParseError(err)
