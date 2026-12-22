@@ -26,7 +26,7 @@ use windows::Win32::System::Diagnostics::Etw::TRACE_QUERY_INFO_CLASS;
 
 use super::etw_types::*;
 use crate::native::etw_types::event_record::EventRecord;
-use crate::provider::event_filter::EventFilterDescriptor;
+use crate::provider::event_filter::{normalize_native_filters, EventFilterDescriptor};
 use crate::provider::Provider;
 use crate::trace::callback_data::CallbackData;
 use crate::trace::{RealTimeTraceTrait, TraceProperties};
@@ -456,19 +456,17 @@ pub(crate) fn enable_provider(
     match filter_invalid_control_handle(control_handle) {
         None => Err(EvntraceNativeError::InvalidHandle),
         Some(handle) => {
-            let owned_event_filter_descriptors: Vec<EventFilterDescriptor> = provider
-                .filters()
+            let invalid_filter = |error: Box<dyn std::error::Error>| {
+                EvntraceNativeError::IoError(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    format!("invalid ETW event filter: {error}"),
+                ))
+            };
+            let filters = normalize_native_filters(provider.filters()).map_err(invalid_filter)?;
+            let owned_event_filter_descriptors: Vec<EventFilterDescriptor> = filters
                 .iter()
-                .map(|filter| {
-                    filter.to_event_filter_descriptor().map_err(|error| {
-                        EvntraceNativeError::IoError(std::io::Error::new(
-                            std::io::ErrorKind::InvalidInput,
-                            format!("invalid ETW event filter: {error}"),
-                        ))
-                    })
-                })
+                .map(|filter| filter.to_event_filter_descriptor().map_err(invalid_filter))
                 .collect::<Result<_, _>>()?;
-
             let parameters = EnableTraceParameters::create(
                 provider.guid(),
                 provider.trace_flags(),
