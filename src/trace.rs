@@ -1220,7 +1220,7 @@ pub fn stop_trace_by_name(trace_name: &str) -> TraceResult<()> {
             return Ok(());
         }
         return Err(TraceError::EtwNativeError(EvntraceNativeError::IoError(
-            std::io::Error::from_raw_os_error(e.code().0),
+            crate::native::evntrace::io_error_from_hresult(e.code()),
         )));
     }
 
