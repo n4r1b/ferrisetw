@@ -91,7 +91,9 @@ impl serde::ser::Serialize for EventSerializer<'_> {
     where
         S: serde::ser::Serializer,
     {
-        let mut state = serializer.serialize_struct("Record", 4)?;
+        let field_count =
+            1 + usize::from(self.options.include_schema) + usize::from(self.options.include_header);
+        let mut state = serializer.serialize_struct("Record", field_count)?;
 
         if self.options.include_schema {
             let schema = SchemaSer::new(self.schema);
@@ -180,7 +182,7 @@ impl serde::ser::Serialize for HeaderSer<'_> {
         state.serialize_field("Size", &self.header.Size)?;
         state.serialize_field("HeaderType", &self.header.HeaderType)?;
         state.serialize_field("Flags", &self.header.Flags)?;
-        state.serialize_field("EventProperty", &self.header.Flags)?;
+        state.serialize_field("EventProperty", &self.header.EventProperty)?;
         state.serialize_field("ThreadId", &self.header.ThreadId)?;
         state.serialize_field("ProcessId", &self.header.ProcessId)?;
         state.serialize_field("TimeStamp", &FileTime::from_quad(self.header.TimeStamp))?;
@@ -726,3 +728,7 @@ mod tests {
 #[cfg(test)]
 #[path = "ser/unaligned_array_tests.rs"]
 mod unaligned_array_tests;
+
+#[cfg(test)]
+#[path = "ser/review_tests.rs"]
+mod review_tests;

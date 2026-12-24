@@ -57,8 +57,12 @@ fn record(payload: &[u8], pointer_size: usize) -> EventRecord {
 /// rather than with [`layout::fixed_property_size`] or [`Parser::find_property_size`].
 ///
 /// It covers only the property shapes these tests build, and panics on any other.
-fn reference_size(property: &Property, remaining: &[u8], pointer_size: usize) -> usize {
-    match property.info {
+fn reference_size(
+    property: &Property,
+    remaining: &[u8],
+    pointer_size: usize,
+) -> Result<usize, ParserError> {
+    Ok(match property.info {
         PropertyInfo::Value {
             in_type: TdhInType::InTypePointer,
             ..
@@ -68,11 +72,12 @@ fn reference_size(property: &Property, remaining: &[u8], pointer_size: usize) ->
             length: PropertyLength::Length(0),
             ..
         } => {
-            // Up to and including the UTF-16 terminator, or every whole code unit left.
+            // A null-terminated string must contain a complete terminator.
             let units = remaining.len() / 2;
             (0..units)
                 .find(|&i| remaining[2 * i] == 0 && remaining[2 * i + 1] == 0)
-                .map_or(2 * units, |i| 2 * i + 2)
+                .map(|i| 2 * i + 2)
+                .ok_or_else(|| ParserError::PropertyError("unterminated UTF-16 string".into()))?
         }
         PropertyInfo::Value {
             in_type: TdhInType::InTypeAnsiString,
@@ -81,7 +86,8 @@ fn reference_size(property: &Property, remaining: &[u8], pointer_size: usize) ->
         } => remaining
             .iter()
             .position(|&b| b == 0)
-            .map_or(remaining.len(), |i| i + 1),
+            .map(|i| i + 1)
+            .ok_or_else(|| ParserError::PropertyError("unterminated ANSI string".into()))?,
         PropertyInfo::Value {
             length: PropertyLength::Length(length),
             ..
@@ -103,7 +109,7 @@ fn reference_size(property: &Property, remaining: &[u8], pointer_size: usize) ->
             "the reference doesn't model property {:?}; extend it before using it in a test",
             property.name
         ),
-    }
+    })
 }
 
 /// The reference implementation: the raw bytes of the first property called `name`, found by
@@ -121,7 +127,8 @@ fn sequential_walk(
 
     let mut remaining = record.user_buffer();
     for property in &properties[..=index] {
-        let size = reference_size(property, remaining, pointer_size);
+        let size =
+            reference_size(property, remaining, pointer_size).map_err(|e| format!("{e:?}"))?;
         if size > remaining.len() {
             return Err(format!(
                 "{:?}",

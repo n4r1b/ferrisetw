@@ -263,26 +263,22 @@ impl<'schema, 'record> Parser<'schema, 'record> {
         {
             match in_type {
                 TdhInType::InTypeAnsiString => {
-                    let mut l = 0;
-                    for char in remaining_user_buffer {
-                        if char == &0 {
-                            l += 1; // include the final null byte
-                            break;
-                        }
-                        l += 1;
-                    }
-                    return Ok(l);
+                    return remaining_user_buffer
+                        .iter()
+                        .position(|byte| *byte == 0)
+                        .map(|position| position + 1)
+                        .ok_or_else(|| {
+                            ParserError::PropertyError("unterminated ANSI string".into())
+                        });
                 }
                 TdhInType::InTypeUnicodeString => {
-                    let mut l = 0;
-                    for bytes in remaining_user_buffer.chunks_exact(2) {
-                        if bytes[0] == 0 && bytes[1] == 0 {
-                            l += 2;
-                            break;
-                        }
-                        l += 2;
-                    }
-                    return Ok(l);
+                    return remaining_user_buffer
+                        .chunks_exact(2)
+                        .position(|bytes| bytes[0] == 0 && bytes[1] == 0)
+                        .map(|position| (position + 1) * 2)
+                        .ok_or_else(|| {
+                            ParserError::PropertyError("unterminated UTF-16 string".into())
+                        });
                 }
                 _ => (),
             }
@@ -1306,3 +1302,7 @@ mod array_count_tests;
 #[cfg(test)]
 #[path = "parser/type_mismatch_tests.rs"]
 mod type_mismatch_tests;
+
+#[cfg(test)]
+#[path = "parser/review_tests.rs"]
+mod review_tests;

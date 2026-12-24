@@ -398,9 +398,7 @@ where
         if code == ERROR_ALREADY_EXISTS.to_hresult() {
             return Err(EvntraceNativeError::AlreadyExist);
         } else if code != ERROR_SUCCESS.to_hresult() {
-            return Err(EvntraceNativeError::IoError(
-                std::io::Error::from_raw_os_error(code.0),
-            ));
+            return Err(EvntraceNativeError::IoError(io_error_from_hresult(code)));
         }
     }
 
@@ -455,6 +453,16 @@ pub(crate) fn open_trace_with_mode(
         UNIQUE_VALID_CONTEXTS.associate_trace(context, trace_handle);
         Ok(trace_handle)
     }
+}
+
+pub(crate) fn io_error_from_hresult(code: windows::core::HRESULT) -> std::io::Error {
+    let raw = code.0 as u32;
+    let value = if raw & 0xffff_0000 == 0x8007_0000 {
+        (raw & 0xffff) as i32
+    } else {
+        code.0
+    };
+    std::io::Error::from_raw_os_error(value)
 }
 
 fn provider_status(status: windows::Win32::Foundation::WIN32_ERROR) -> EvntraceNativeResult<()> {
@@ -631,9 +639,7 @@ pub(crate) fn process_trace(trace_handle: TraceHandle) -> EvntraceNativeResult<(
         if let Some(callback_data) = processing {
             UNIQUE_VALID_CONTEXTS.end_processing(&callback_data);
         }
-        result.map_err(|err| {
-            EvntraceNativeError::IoError(std::io::Error::from_raw_os_error(err.code().0))
-        })
+        result.map_err(|err| EvntraceNativeError::IoError(io_error_from_hresult(err.code())))
     }
 }
 
@@ -666,9 +672,7 @@ pub(crate) fn control_trace(
             }
             .ok();
 
-            result.map_err(|err| {
-                EvntraceNativeError::IoError(std::io::Error::from_raw_os_error(err.code().0))
-            })
+            result.map_err(|err| EvntraceNativeError::IoError(io_error_from_hresult(err.code())))
         }
     }
 }
@@ -718,9 +722,9 @@ pub(crate) fn close_trace(
                     UNIQUE_VALID_CONTEXTS.mark_close_pending(callback_data);
                     Ok(true)
                 }
-                Err(err) => Err(EvntraceNativeError::IoError(
-                    std::io::Error::from_raw_os_error(err.code().0),
-                )),
+                Err(err) => Err(EvntraceNativeError::IoError(io_error_from_hresult(
+                    err.code(),
+                ))),
             }
         }
     }
@@ -739,9 +743,7 @@ pub(crate) fn query_info(class: TraceInformation, buf: &mut [u8]) -> EvntraceNat
     }
     .ok();
 
-    result.map_err(|err| {
-        EvntraceNativeError::IoError(std::io::Error::from_raw_os_error(err.code().0))
-    })
+    result.map_err(|err| EvntraceNativeError::IoError(io_error_from_hresult(err.code())))
 }
 
 #[cfg(test)]
@@ -844,5 +846,26 @@ mod context_tests {
         assert!(!contexts.is_valid(ctx));
         assert!(contexts.insert(&callback).is_ok());
         contexts.remove_context(&callback);
+    }
+}
+
+#[cfg(test)]
+mod hresult_tests {
+    use super::io_error_from_hresult;
+    use windows::core::HRESULT;
+
+    #[test]
+    fn win32_hresult_preserves_permission_denied() {
+        let error = io_error_from_hresult(HRESULT(0x8007_0005u32 as i32));
+        assert_eq!(error.raw_os_error(), Some(5));
+        assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+    }
+
+    #[test]
+    fn non_win32_hresult_is_preserved() {
+        assert_eq!(
+            io_error_from_hresult(HRESULT(0x8000_4005u32 as i32)).raw_os_error(),
+            Some(0x8000_4005u32 as i32)
+        );
     }
 }
