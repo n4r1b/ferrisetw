@@ -100,9 +100,9 @@
 //! [Source]: https://docs.microsoft.com/en-us/windows/win32/etw/about-event-tracing
 //!
 //! # Log messages
-//! ferrisetw may (very) occasionally write error log messages using the [`log`](https://docs.rs/log/latest/log/) crate.<br/>
-//! In case you want them to be printed to the console, your binary should use one of the various logger implementations. [`env_logger`](https://docs.rs/env_logger/latest/env_logger/) is one of them.<br/>
-//! You can have a look at how to use it in the `examples/` folder in the GitHub repository.
+//! FerrisETW uses the [`log`](https://docs.rs/log/latest/log/) facade. The application chooses and initializes its logger, such as [`env_logger`](https://docs.rs/env_logger/latest/env_logger/).
+//! Background trace processing errors are logged at error level. Cleanup failures during drop are logged at warning level because they cannot be returned to the caller.
+//! Operations returning `Result` expose their errors to the caller. Trace, provider, schema and parser errors implement `std::error::Error` and expose nested causes where available. A startup rollback error includes both failures in its display, with the startup failure as its source.
 
 #[macro_use]
 extern crate memoffset;

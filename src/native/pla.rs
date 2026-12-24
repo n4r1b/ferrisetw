@@ -12,6 +12,24 @@ pub enum PlaError {
     ComError(Error),
 }
 
+impl std::fmt::Display for PlaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("provider not found"),
+            Self::ComError(error) => write!(f, "provider lookup error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for PlaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ComError(error) => Some(error),
+            Self::NotFound => None,
+        }
+    }
+}
+
 impl From<Error> for PlaError {
     fn from(error: Error) -> Self {
         Self::ComError(error)

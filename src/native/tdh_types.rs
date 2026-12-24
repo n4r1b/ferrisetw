@@ -20,6 +20,8 @@ pub enum PropertyError {
     UnimplementedType(&'static str),
 }
 
+impl std::error::Error for PropertyError {}
+
 impl std::fmt::Display for PropertyError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {

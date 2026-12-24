@@ -73,6 +73,31 @@ pub enum TraceError {
     },
 }
 
+impl std::fmt::Display for TraceError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidTraceName => f.write_str("invalid ETW trace name"),
+            Self::EtwNativeError(error) => write!(f, "ETW trace error: {error}"),
+            Self::StartupRollback { startup, rollback } => {
+                write!(
+                    f,
+                    "trace startup failed: {startup}; rollback failed: {rollback}"
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for TraceError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::EtwNativeError(error) => Some(error),
+            Self::StartupRollback { startup, .. } => Some(startup),
+            Self::InvalidTraceName => None,
+        }
+    }
+}
+
 impl From<crate::native::EvntraceNativeError> for TraceError {
     fn from(err: crate::native::EvntraceNativeError) -> Self {
         TraceError::EtwNativeError(err)
@@ -80,6 +105,12 @@ impl From<crate::native::EvntraceNativeError> for TraceError {
 }
 
 type TraceResult<T> = Result<T, TraceError>;
+
+fn log_trace_failure(result: TraceResult<()>, level: log::Level, context: &str) {
+    if let Err(error) = result {
+        log::log!(level, "{context}: {error}");
+    }
+}
 
 fn trace_name_to_wide(name: &str) -> TraceResult<U16CString> {
     // The properties buffer stores UTF-16 code units, including a separate terminator.
@@ -1025,7 +1056,13 @@ impl<T: RealTimeTraceTrait + PrivateRealTimeTraceTrait> TraceBuilder<T> {
     pub fn start_and_process(self) -> TraceResult<T> {
         let (trace, trace_handle) = self.start()?;
 
-        std::thread::spawn(move || UserTrace::process_from_handle(trace_handle));
+        std::thread::spawn(move || {
+            log_trace_failure(
+                UserTrace::process_from_handle(trace_handle),
+                log::Level::Error,
+                "ETW real-time processing failed",
+            );
+        });
 
         Ok(trace)
     }
@@ -1110,7 +1147,13 @@ impl FileTraceBuilder {
     pub fn start_and_process(self) -> TraceResult<FileTrace> {
         let (trace, trace_handle) = self.start()?;
 
-        std::thread::spawn(move || FileTrace::process_from_handle(trace_handle));
+        std::thread::spawn(move || {
+            log_trace_failure(
+                FileTrace::process_from_handle(trace_handle),
+                log::Level::Error,
+                "ETW file processing failed",
+            );
+        });
 
         Ok(trace)
     }
@@ -1118,19 +1161,31 @@ impl FileTraceBuilder {
 
 impl Drop for UserTrace {
     fn drop(&mut self) {
-        let _ignored_error_in_drop = self.non_consuming_stop();
+        log_trace_failure(
+            self.non_consuming_stop(),
+            log::Level::Warn,
+            "Failed to clean up UserTrace",
+        );
     }
 }
 
 impl Drop for KernelTrace {
     fn drop(&mut self) {
-        let _ignored_error_in_drop = self.non_consuming_stop();
+        log_trace_failure(
+            self.non_consuming_stop(),
+            log::Level::Warn,
+            "Failed to clean up KernelTrace",
+        );
     }
 }
 
 impl Drop for FileTrace {
     fn drop(&mut self) {
-        let _ignored_error_in_drop = self.non_consuming_stop();
+        log_trace_failure(
+            self.non_consuming_stop(),
+            log::Level::Warn,
+            "Failed to clean up FileTrace",
+        );
     }
 }
 
@@ -1571,3 +1626,89 @@ mod test {
 #[cfg(test)]
 #[path = "trace/stack_tracing_tests.rs"]
 mod stack_tracing_tests;
+
+#[cfg(test)]
+mod error_logging_tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct TestLogger(Mutex<Vec<(log::Level, String)>>);
+
+    impl log::Log for TestLogger {
+        fn enabled(&self, _: &log::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn log(&self, record: &log::Record<'_>) {
+            let message = record.args().to_string();
+            if message.starts_with("diagnostic-test-")
+                || message
+                    == "Failed to clean up FileTrace: ETW trace error: invalid ETW trace handle"
+            {
+                if let Ok(mut entries) = self.0.lock() {
+                    entries.push((record.level(), message));
+                }
+            }
+        }
+
+        fn flush(&self) {}
+    }
+
+    #[test]
+    fn background_and_cleanup_failures_log_at_distinct_levels() {
+        static LOGGER: TestLogger = TestLogger(Mutex::new(Vec::new()));
+        log::set_logger(&LOGGER).expect("install test logger");
+        let previous_level = log::max_level();
+        log::set_max_level(log::LevelFilter::Warn);
+
+        log_trace_failure(Ok(()), log::Level::Error, "diagnostic-test-success");
+        log_trace_failure(
+            FileTrace::process_from_handle(TraceHandle {
+                Value: u32::MAX as u64,
+            }),
+            log::Level::Error,
+            "diagnostic-test-background",
+        );
+        log_trace_failure(
+            Err(TraceError::InvalidTraceName),
+            log::Level::Warn,
+            "diagnostic-test-cleanup",
+        );
+
+        // The 32-bit invalid-handle sentinel is rejected before calling Windows.
+        drop(FileTrace {
+            trace_handle: TraceHandle {
+                Value: u32::MAX as u64,
+            },
+            callback_data: Arc::new(CallbackData::FromFile(CallbackDataFromFile::new(Box::new(
+                |_, _| {},
+            )))),
+        });
+
+        log::set_max_level(previous_level);
+        let entries = LOGGER.0.lock().expect("read test logs");
+        assert_eq!(entries.len(), 3);
+        assert_eq!(
+            entries[0],
+            (
+                log::Level::Error,
+                "diagnostic-test-background: ETW trace error: invalid ETW trace handle".to_owned()
+            )
+        );
+        assert_eq!(
+            entries[1],
+            (
+                log::Level::Warn,
+                "diagnostic-test-cleanup: invalid ETW trace name".to_owned()
+            )
+        );
+        assert_eq!(
+            entries[2],
+            (
+                log::Level::Warn,
+                "Failed to clean up FileTrace: ETW trace error: invalid ETW trace handle"
+                    .to_owned()
+            )
+        );
+    }
+}

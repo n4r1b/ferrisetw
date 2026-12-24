@@ -59,7 +59,14 @@ impl fmt::Display for EventMapError {
     }
 }
 
-impl std::error::Error for EventMapError {}
+impl std::error::Error for EventMapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Native(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 fn word(bytes: &[u8], offset: usize) -> Result<u32, EventMapError> {
     let end = offset

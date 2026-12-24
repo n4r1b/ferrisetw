@@ -19,6 +19,22 @@ pub enum SchemaError {
     TdhNativeError(tdh::TdhNativeError),
 }
 
+impl std::fmt::Display for SchemaError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TdhNativeError(error) => write!(f, "schema lookup failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for SchemaError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::TdhNativeError(error) => Some(error),
+        }
+    }
+}
+
 impl From<tdh::TdhNativeError> for SchemaError {
     fn from(err: tdh::TdhNativeError) -> Self {
         SchemaError::TdhNativeError(err)

@@ -45,6 +45,25 @@ pub enum EvntraceNativeError {
     IoError(std::io::Error),
 }
 
+impl std::fmt::Display for EvntraceNativeError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidHandle => f.write_str("invalid ETW trace handle"),
+            Self::AlreadyExist => f.write_str("ETW session already exists"),
+            Self::IoError(error) => write!(f, "ETW I/O error: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for EvntraceNativeError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::IoError(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 pub(crate) type EvntraceNativeResult<T> = Result<T, EvntraceNativeError>;
 
 const INITIAL_QUERY_TRACE_CAPACITY: usize = 64;

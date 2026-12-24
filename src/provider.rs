@@ -24,6 +24,22 @@ pub enum ProviderError {
     ComProvider(crate::native::PlaError),
 }
 
+impl std::fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::ComProvider(error) => write!(f, "provider lookup failed: {error}"),
+        }
+    }
+}
+
+impl std::error::Error for ProviderError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::ComProvider(error) => Some(error),
+        }
+    }
+}
+
 impl From<crate::native::PlaError> for ProviderError {
     fn from(err: crate::native::PlaError) -> Self {
         ProviderError::ComProvider(err)

@@ -52,6 +52,18 @@ pub enum ParserError {
     TdhNativeError(crate::native::TdhNativeError),
 }
 
+impl std::error::Error for ParserError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Utf8Error(error) => Some(error),
+            Self::SliceError(error) => Some(error),
+            Self::SddlNativeError(error) => Some(error),
+            Self::TdhNativeError(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
 impl From<crate::native::TdhNativeError> for ParserError {
     fn from(err: crate::native::TdhNativeError) -> Self {
         ParserError::TdhNativeError(err)
