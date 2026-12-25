@@ -33,68 +33,40 @@
 //! be pretty neat and that's where this crate comes into play 🔥
 //!
 //! # Getting started
-//! If you are familiar with KrabsEtw you'll see using the crate is very similar, in case you are not
-//! familiar with it the following example shows the basics on how to build a provider, start a trace
-//! and handle the Event in the callback
+//! The following example starts an owned user trace and processes events on a background thread.
+//! Starting or opening ETW sessions may require an elevated Windows token or appropriate permissions.
 //!
 //! ```no_run
-//! use ferrisetw::EventRecord;
-//! use ferrisetw::schema_locator::SchemaLocator;
-//! use ferrisetw::parser::Parser;
-//! use ferrisetw::provider::Provider;
-//! use ferrisetw::trace::{UserTrace, TraceTrait};
-//! use windows::core::GUID;
+//! use ferrisetw::{provider::Provider, trace::UserTrace, EventRecord, GUID, SchemaLocator};
+//! use std::time::Duration;
 //!
-//! fn process_callback(record: &EventRecord, schema_locator: &SchemaLocator) {
-//!     // Basic event scrutinizing can be done directly from the `EventRecord`
-//!     if record.event_id() == 2 {
-//!         // More advanced info can be retrieved from the event schema
-//!         // (the SchemaLocator caches the schema for a given kind of event, so this call is cheap in case you've already encountered the same event kind previously)
-//!         match schema_locator.event_schema(record) {
-//!             Err(err) => println!("Error {:?}", err),
-//!             Ok(schema) => {
-//!                 println!("Received an event from provider {}", schema.provider_name());
-//!
-//!                 // Finally, properties for a given event can be retrieved using a Parser
-//!                 let parser = Parser::create(record, &schema);
-//!
-//!                 // You'll need type inference to tell ferrisetw what type you want to parse into
-//!                 // In actual code, be sure to correctly handle Err values!
-//!                 let process_id: u32 = parser.try_parse("ProcessID").unwrap();
-//!                 let image_name: String = parser.try_parse("ImageName").unwrap();
-//!                 println!("PID: {} ImageName: {}", process_id, image_name);
-//!             }
-//!         }
-//!     }
-//! }
-//!
-//! fn main() {
-//!     // First we build a Provider
-//!     let process_provider = Provider
-//!         ::by_guid(GUID::from_u128(0x22fb2cd60e7b422ba0c72fad1fd0e716)) // Microsoft-Windows-Kernel-Process
-//!         .add_callback(process_callback)
-//!         // .add_callback(process_callback) // it is possible to add multiple callbacks for a given provider
-//!         // .add_filter(event_filters)      // it is possible to filter by event ID, process ID, etc.
+//! fn main() -> Result<(), Box<dyn std::error::Error>> {
+//!     let provider = Provider::by_guid(GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716))
+//!         .add_callback(|record: &EventRecord, _: &SchemaLocator| {
+//!             println!("Event {} from {:?}", record.event_id(), record.provider_id());
+//!         })
 //!         .build();
 //!
-//!     // We start a real-time trace session for the previously registered provider
-//!     // Callbacks will be run in a separate thread.
-//!     let mut trace = UserTrace::new()
-//!         .named(String::from("MyTrace"))
-//!         .enable(process_provider)
-//!         // .enable(other_provider) // It is possible to enable multiple providers on the same trace.
-//!         // .set_etl_dump_file(...) // It is possible to dump the events that the callbacks are processing into a file
-//!         .start_and_process()       // This call will spawn the thread for you.
-//!                                    // See the doc for alternative ways of processing the trace,
-//!                                    // with more or less flexibility regarding this spawned thread.
-//!         .unwrap();
-//!
-//!     std::thread::sleep(std::time::Duration::from_secs(3));
-//!
-//!     // We stop the trace
-//!     trace.stop();
+//!     let trace = UserTrace::new().enable(provider).start_and_process()?;
+//!     std::thread::sleep(Duration::from_secs(3));
+//!     trace.stop()?;
+//!     Ok(())
 //! }
 //! ```
+//!
+//! Use [`SchemaLocator::event_schema`] and [`parser::Parser::create`] to decode properties.
+//! Handle errors from `try_parse` when a property is missing or has a different type.
+//!
+//! # Session ownership and callbacks
+//! A new trace preserves an existing session by default. Use [`trace::TraceBuilder::open_existing`]
+//! to consume a session without owning it. Closing that consumer leaves the session running.
+//! Set `stop_if_exist(true)` only when replacing an existing session is intended.
+//!
+//! User, kernel and file traces support opt-in callback panic isolation. Enable it with
+//! `isolate_callback_panics()` and retrieve disabled callbacks through `take_callback_failures()`.
+//! Isolation requires unwinding and cannot recover from `panic = "abort"`.
+//! For raw kernel timestamps, use [`trace::KernelTrace::new_raw`]. Raw QPC ticks are comparable
+//! only within the same clock domain.
 //!
 //! [KrabsETW]: https://github.com/microsoft/krabsetw/
 //! [Source]: https://docs.microsoft.com/en-us/windows/win32/etw/about-event-tracing

@@ -35,7 +35,7 @@ fn main() {
     let kernel_trace = KernelTrace::new()
         .named(String::from("MyKernelProvider"))
         .enable(provider)
-        .stop_if_exist(true)
+        .stop_if_exist(false) // Never replace a session owned by another process
         .start_and_process()
         .unwrap();
 

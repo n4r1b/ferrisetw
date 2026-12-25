@@ -6,31 +6,51 @@ It started as a [KrabsETW](https://github.com/microsoft/krabsetw/) rip-off writt
 All credits go to the team at Microsoft who develop KrabsEtw, without it, this project probably wouldn't be a thing.<br/>
 Since version 1.0, the API and internal architecture of this crate is slightly diverging from `krabsetw`, so that it is more Rust-idiomatic.
 
-## Examples
-You can find a examples within the
-  [crate documentation on doc.rs](https://docs.rs/ferrisetw),
-  as well as the [examples](./examples) and the [tests](./tests) folders.
+## Getting started
 
-If you are familiar with KrabsETW you'll see that is very similar.
-In case you've never used KrabsETW before, the examples are very straight forward and should be easy to follow. If you have any issues don't hesitate in asking.
+FerrisETW consumes Windows Event Tracing (ETW) events in real time or from an ETL file. Starting or opening a session may require an elevated Windows token or permissions granted by the session owner.
 
-## Documentation
-This crate is documented at [docs.rs](https://docs.rs/crate/ferrisetw/latest).
+Add `ferrisetw` to your Cargo project. The following example starts a user trace, receives events on a background thread, and stops the owned session.
 
-## Notes
-- The project is still WIP.
-  Feel free to report bugs, issues, feature requests, etc.
-  Of course, contributing will be happily accepted!
+```rust
+use ferrisetw::{provider::Provider, trace::UserTrace, EventRecord, GUID, SchemaLocator};
+use std::time::Duration;
 
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let provider = Provider::by_guid(GUID::from_u128(0x22fb2cd6_0e7b_422b_a0c7_2fad1fd0e716))
+        .add_callback(|record: &EventRecord, _: &SchemaLocator| {
+            println!("Event {} from {:?}", record.event_id(), record.provider_id());
+        })
+        .build();
 
-- The types available for parsing are those that implement the trait TryParse for Parser, basic types are already
-  implemented. In the near future I'll add more :)
+    let trace = UserTrace::new().enable(provider).start_and_process()?;
+    std::thread::sleep(Duration::from_secs(3));
+    trace.stop()?;
+    Ok(())
+}
+```
 
+Use `SchemaLocator::event_schema` and `Parser::create` to decode event properties. Call `try_parse::<T>(name)` with a supported Rust type and handle errors for missing or mismatched properties.
 
-- I tried to keep dependencies as minimal as possible, also you'll see I went with the new [windows-rs](https://github.com/microsoft/windows-rs) instead of
-  using the [winapi](https://docs.rs/winapi/0.3.9/winapi/). This is a personal decision mainly because I believe the
-  Windows bindings is going to be the "standard" to interact with the Windows API in the near future.
+## Features
 
+- `serde` enables `EventSerializer` and `EventSerializerOptions` for Serde serialization.
+- `time_rs` enables conversion of timestamps to `time::OffsetDateTime`.
+
+The APIs described below are available starting with 1.2.1. Both features are opt-in. For example, use `ferrisetw = { version = "1.2.1", features = ["serde", "time_rs"] }` in `Cargo.toml`.
+
+## Trace management
+
+- Use `query_running_trace_names()` to list sessions visible to the current Windows token. Use `open_existing()` to consume an existing session without taking ownership. Closing the consumer leaves that session running.
+- New trace builders preserve existing sessions by default. `stop_if_exist(true)` can stop a session owned by another process, so enable it only when replacement is intended.
+- `isolate_callback_panics()` disables only the failing callback or predicate and lets other callbacks continue. Read failures with `take_callback_failures()`. This requires unwinding and cannot recover from `panic = "abort"`.
+- Kernel traces support configurable clocks and stack tracing. `KernelTrace::new_raw()` delivers raw QPC ticks for newly created sessions. Compare ticks only within the same clock domain.
+
+## Examples and documentation
+
+See the [examples](./examples) for [existing sessions](./examples/existing_session.rs), [callback isolation](./examples/callback_isolation.rs), [raw kernel timestamps](./examples/raw_kernel_timestamps.rs), and [custom schemas](./examples/custom_schema.rs). The [tests](./tests) include additional Windows ETW scenarios.
+
+Run the existing-session example with `cargo run --example existing_session -- SESSION_NAME`. The example waits until the session ends. The kernel example requires appropriate Windows privileges. The [API documentation](https://docs.rs/ferrisetw) is available on docs.rs. See the [changelog](./CHANGELOG.md) for release changes and compatibility notes.
 
 ### Acknowledgments
 - First of all, the team at MS who develop KrabsETW!!
