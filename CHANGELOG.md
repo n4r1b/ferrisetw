@@ -2,9 +2,9 @@
 
 All notable changes to FerrisETW are documented here.
 
-This release draft covers changes since the published 1.2.0 crate. The version number is provisional until the compatibility review is complete.
+Changes since the published 1.2.0 crate.
 
-## 1.2.1 (unreleased draft)
+## 1.2.1
 
 ### Added
 
@@ -36,7 +36,6 @@ This release draft covers changes since the published 1.2.0 crate. The version n
 
 - The public `GUID` and `SID` re-exports now come from `windows` 0.61. Consumers passing types from `windows` 0.57 may need to update their dependency and imports.
 - Callback panic isolation is opt-in. Existing callbacks retain their default behavior unless isolation is enabled.
-- Review downstream builds and session collision behavior before publishing this draft. The dependency and API changes may warrant a different version number.
 
 ### Validation
 

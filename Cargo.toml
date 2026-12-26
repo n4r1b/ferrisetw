@@ -1,8 +1,8 @@
 [package]
 name = "ferrisetw"
-version = "1.2.0"
+version = "1.2.1"
 license = "MIT OR Apache-2.0"
-description = "Basically a KrabsETW rip-off written in Rust"
+description = "Safe Rust abstractions for consuming Event Tracing for Windows (ETW) events"
 keywords = ["etw", "krabsetw", "event", "tracing", "windows"]
 categories = ["api-bindings", "parsing"]
 authors = ["n4r1b", "daladim"]
